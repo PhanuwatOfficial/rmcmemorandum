@@ -3113,8 +3113,22 @@ app.post("/memo/approve/:memoId", verifyToken, async (req, res) => {
       ? memoData.recipientIds
       : (memoData.recipientId ? [memoData.recipientId] : [])
 
+    // Approvers already received a LINE "pending approval" push when the memo was submitted.
+    // If an approver is also a recipient, skip the LINE push after approval to save LINE quota
+    // (the in-app notification + received_memos are still created below).
+    const memoApproverIdSet = new Set(
+      (Array.isArray(memoData.approvers) ? memoData.approvers : [])
+        .map(a => a && a.approverId)
+        .filter(Boolean)
+    )
+
     // Send LINE to all recipients' linked followers
     for (let recipId of recipientIdsList) {
+      // Approver == recipient: already notified once at pending stage -> don't push again
+      if (recipId && memoApproverIdSet.has(recipId)) {
+        continue
+      }
+
       const recipientUser = recipId ? await firebase_get(`users/${recipId}`) : null
       let lineFollowerIds = []
 
