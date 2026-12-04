@@ -7832,6 +7832,89 @@ app.post("/api/rawmat/:memoId/reject", verifyToken, async (req, res) => {
   }
 })
 
+// Cancel a submitted engineering section: engineer takes it back, project returns to "waiting for engineer"
+// and the engineering data entered is wiped so it can be filled in again.
+app.post("/api/rdproject/:memoId/engineering-cancel", verifyToken, async (req, res) => {
+  try {
+    const userId = req.userId
+    const memoId = req.params.memoId  // engineering memo id (..._engineering_XXX)
+
+    const rolesData = await firebase_get('rd_project_roles')
+    const engineerUserId = rolesData?.engineerUserId
+    const approverUserId = rolesData?.approverUserId
+
+    const me = await firebase_get(`users/${userId}`)
+    if (!me) return res.status(404).json({ error: "User not found" })
+    if (userId !== engineerUserId && me.role !== 'admin') {
+      return res.status(403).json({ error: "Only the assigned engineer can cancel engineering data" })
+    }
+
+    // The engineering memo lives in the engineer's received_memos
+    const engineerId = engineerUserId || userId
+    const memo = await firebase_get(`received_memos/${engineerId}/${memoId}`)
+    if (!memo || memo.stage !== 'engineering_pending') {
+      return res.status(404).json({ error: "Engineering memo not found" })
+    }
+    if (!memo.submittedAt) {
+      return res.status(400).json({ error: "Engineering data has not been submitted" })
+    }
+
+    const baseProjectId = memo.projectId || memoId.split('_engineering_')[0]
+
+    // Find the final-approval memo(s) created by the submit. If the approver already acted, it is too late.
+    const approverMemos = (approverUserId && await firebase_get(`received_memos/${approverUserId}`)) || {}
+    const finalKeys = Object.keys(approverMemos).filter(k => {
+      const m = approverMemos[k]
+      return m && m.isRDProject && m.stage === 'final_approval' &&
+        (m.projectId === baseProjectId || k.startsWith(baseProjectId + '_final_'))
+    })
+    const alreadyDecided = finalKeys.some(k => approverMemos[k].status !== 'pending_approval')
+    if (alreadyDecided) {
+      return res.status(409).json({ error: "Cannot cancel: the final approval has already been processed" })
+    }
+
+    // 1) Remove the pending final-approval memos (and their notifications) from the approver
+    for (const k of finalKeys) {
+      await firebase_delete(`received_memos/${approverUserId}/${k}`)
+    }
+    if (approverUserId && finalKeys.length > 0) {
+      const notifs = await firebase_get(`notifications/${approverUserId}`)
+      if (notifs && typeof notifs === 'object') {
+        for (const [nid, n] of Object.entries(notifs)) {
+          if (n && finalKeys.includes(n.memoId)) {
+            await firebase_delete(`notifications/${approverUserId}/${nid}`)
+          }
+        }
+      }
+    }
+
+    // 2) Reset the engineering memo: drop submission info and the engineering data
+    const ENGINEERING_CONTENT_KEYS = ['Raw Material Cost', 'Other Cost', 'Production Cost', 'Total Cost', 'MOQ', 'Break-even Point']
+    const resetContent = { ...(memo.content || {}) }
+    ENGINEERING_CONTENT_KEYS.forEach(key => delete resetContent[key])
+
+    const resetMemo = { ...memo, status: 'pending_approval', content: resetContent }
+    delete resetMemo.submittedAt
+    delete resetMemo.submittedBy
+    delete resetMemo.submittedByName
+    delete resetMemo.engineeringData
+
+    await firebase_set(`received_memos/${engineerId}/${memoId}`, resetMemo)
+
+    addLog('info', 'rd_project_engineering_cancelled', {
+      memoId,
+      projectId: baseProjectId,
+      cancelledBy: userId,
+      cancelledByName: `${me.name} ${me.surname || ''}`.trim(),
+      removedFinalApprovalMemos: finalKeys.length
+    })
+
+    res.json({ status: "Engineering submission cancelled - back to awaiting engineer", memoId, stage: 'engineering_pending' })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // Approve R&D Project (multi-stage approval workflow)
 app.post("/api/rdproject/:projectId/approve", verifyToken, async (req, res) => {
   try {

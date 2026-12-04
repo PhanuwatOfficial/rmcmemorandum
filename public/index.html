@@ -7293,6 +7293,7 @@
         // ──────────────────────────────────────────────
         let currentLanguage = localStorage.getItem('preferredLanguage') || 'th'
         let rdProjectEngineeringEditMode = false  // Flag to track if editing engineering section
+        let rdProjectEngineeringMemoId = null  // memoId of the engineering memo currently being filled (avoids picking the wrong project)
         let currentRDProjectData = {}  // Store R&D project form data for re-population
 
         // Translations object (imported from 0-translate.js)
@@ -7731,6 +7732,9 @@
                 enterBreakEven: "กรอกจุดคุ้มทุน...",
                 submitProject: "ส่งโครงการ",
                 fillEngineering: "กรอกข้อมูลวิศวกรรม",
+                cancelEngineering: "ยกเลิกข้อมูลวิศวกรรม",
+                cancelEngineeringConfirm: "ยกเลิกข้อมูลวิศวกรรมที่กรอกไป? ข้อมูลจะถูกลบและสถานะจะกลับเป็น \"รอวิศวกร\" เพื่อกรอกใหม่",
+                cancelEngineeringSuccess: "ยกเลิกแล้ว สถานะกลับเป็นรอวิศวกร สามารถกรอกใหม่ได้",
                 followers: "ผู้ติดตาม",
                 links: "การเชื่อมโยง",
                 shopCompanyName: "ร้าน / บริษัท",
@@ -8387,6 +8391,9 @@
                 enterBreakEven: "Enter break-even point...",
                 submitProject: "Submit Project",
                 fillEngineering: "Fill Engineering",
+                cancelEngineering: "Cancel Engineering",
+                cancelEngineeringConfirm: "Cancel the submitted engineering data? The data will be deleted and the project returns to \"Waiting for engineer\".",
+                cancelEngineeringSuccess: "Cancelled. Status is back to waiting for engineer; you can fill it in again.",
                 followers: "followers",
                 links: "links",
                 shopCompanyName: "Shop / Company Name",
@@ -9073,6 +9080,7 @@
             // Reset engineering edit mode when leaving rdproject view
             if (name !== 'rdproject' && rdProjectEngineeringEditMode) {
                 rdProjectEngineeringEditMode = false
+                rdProjectEngineeringMemoId = null
                 // Re-enable all fields in R&D project form
                 const rdProjectView = document.getElementById('view-rdproject')
                 if (rdProjectView) {
@@ -9206,7 +9214,8 @@
             //     updateMemoTableColumnVisibility()
             // }
             if (name === 'rdproject' && currentUser) {
-                clearRDProject()
+                // In engineering-fill mode the project number belongs to the existing project: don't generate a new one
+                clearRDProject(!rdProjectEngineeringEditMode)
                 updateTypeCheckboxStyle()
                 
                 // Disable engineering section by default when entering rdproject view
@@ -11319,12 +11328,14 @@
         let currentRDProjectNumber = ''
 
         async function loadRDProjectNumber() {
+            if (rdProjectEngineeringEditMode) return  // filling engineering data for an existing project: keep its number
             try {
                 
                 const res = await fetch('/next-rdproject-number', {
                     headers: { 'Authorization': `Bearer ${authToken}` }
                 })
                 const data = await res.json()
+                if (rdProjectEngineeringEditMode) return  // mode changed while the request was in flight
                 if (data.projectNumber) {
                     currentRDProjectNumber = data.projectNumber
                     const rdProjectNoInput = document.getElementById('rdProjectNo')
@@ -12438,7 +12449,12 @@
                 setStatus('statusRDProject', 'info', 'hourglass_empty', 'Submitting engineering section...')
 
                 // Find the engineering memo in received memos
-                const engineeringMemo = cachedReceivedMemos.find(m => m.stage === 'engineering_pending')
+                // Use the memo that was opened via "Fill Engineering" (not just the first pending one).
+                // Fallbacks: match by the project number shown in the form, only among memos not yet submitted.
+                const formProjectNo = getElementValue('rdProjectNo')
+                const engineeringMemo =
+                    (rdProjectEngineeringMemoId && cachedReceivedMemos.find(m => m.memoId === rdProjectEngineeringMemoId)) ||
+                    cachedReceivedMemos.find(m => m.stage === 'engineering_pending' && !m.submittedAt && formProjectNo && m.docNumber === formProjectNo)
                 if (!engineeringMemo) {
                     setStatus('statusRDProject', 'error', 'error', 'Engineering memo not found')
                     return
@@ -12488,9 +12504,37 @@
             }
         }
 
+        // Engineer cancels a submitted engineering section -> status returns to "รอวิศวกร", data is wiped
+        async function cancelEngineeringSubmission(memoId) {
+            const t = translations[currentLanguage] || {}
+            const msg = t['cancelEngineeringConfirm'] || 'Cancel the submitted engineering data? The data will be deleted and the project returns to "Waiting for engineer".'
+            if (!confirm(msg)) return
+            try {
+                const res = await fetch(`/api/rdproject/${encodeURIComponent(memoId)}/engineering-cancel`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json' }
+                })
+                const data = await res.json()
+                if (res.ok) {
+                    viewLoadStatus['received-memos'] = false
+                    viewLoadStatus['pending-approvals'] = false
+                    viewLoadStatus['sent-memos'] = false
+                    viewLoadStatus['dashboard'] = false
+                    loadReceivedMemos()
+                    loadPendingApprovals()
+                    await showAlertModal(t['cancelEngineeringSuccess'] || 'Engineering submission cancelled. You can fill it in again.', 'success')
+                } else {
+                    await showAlertModal(data.error || 'Failed to cancel engineering submission', 'error')
+                }
+            } catch (e) {
+                await showAlertModal(e.message, 'error')
+            }
+        }
+
         function fillRDProjectEngineering(memoObj) {
             // Set engineering edit mode flag
             rdProjectEngineeringEditMode = true
+            rdProjectEngineeringMemoId = (memoObj && memoObj.memoId) ? memoObj.memoId : null
             
             // Show R&D project view
             showView('rdproject')
@@ -14804,6 +14848,15 @@
               </button>`
                 }
 
+                // Engineer already submitted: allow cancelling so the data can be re-entered
+                let cancelEngineeringButtonHtml = ''
+                if (memo.isRDProject && memo.stage === 'engineering_pending' && memo.submittedAt && memo.status === 'pending_approval') {
+                    cancelEngineeringButtonHtml = `<button class="btn btn-danger btn-sm" onclick="event.stopPropagation(); cancelEngineeringSubmission('${escHtml(memo.memoId)}')" style="font-weight: 600;" title="Cancel engineering submission">
+                <span class="material-symbols-outlined" style="font-size: 14px;">undo</span>
+                <span data-translate="cancelEngineering">Cancel Engineering</span>
+              </button>`
+                }
+
                 rows += `<tr style="cursor: pointer;" onclick="openMemoDetail(${memoJson})">
           <td data-label="Date" style="font-size:12px;"><span style="color:var(--ink-muted);">${dateStr}<br><span style="font-size:11px;">${timeStr}</span></span></td>
           <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);">${memo.documentNo || memo.docNumber || '—'}</td>
@@ -14819,6 +14872,7 @@
           <td data-label="Action" style="text-align: left;">
             <div style="display: flex; gap: 6px; justify-content: flex-start; align-items: center; flex-wrap: wrap;">
               ${fillEngineeringButtonHtml}
+              ${cancelEngineeringButtonHtml}
               ${acknowledgeButtonHtml}
 
               <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation(); openMemoDetail(${memoJson})">
