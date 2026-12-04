@@ -3634,6 +3634,7 @@
                             <span id="sentMemosCountBadge"
                                 style="font-family:'Noto Sans Thai',sans-serif; font-size:11px; font-weight:600; background:var(--surface); border:1px solid var(--border); border-radius:2px; padding:2px 8px; color:var(--ink-muted); margin-left:4px;"></span>
                         </div>
+                        <div id="memoTypeFilter-sent" style="margin-left:auto; position:relative;"></div>
                         <div style="display:none; gap:10px;">
                             <button class="btn btn-ghost btn-sm" onclick="loadSentMemos()">
                                 <span class="material-symbols-outlined">refresh</span>
@@ -3652,7 +3653,7 @@
                             <thead>
                                 <tr>
                                     <th data-translate="date">Date</th>
-                                    <th style="width:5%" data-translate="docNumber">DocNumber</th>
+                                    <th style="width:5%;white-space:nowrap;" data-translate="docNumber">DocNumber</th>
                                     <th style="width:20%" data-translate="title">Title</th>
                                     <th data-translate="sender" class="th-sender-col" style="display:none;">Sender</th>
                                     <th style="width:15%" data-translate="recipient">Recipient</th>
@@ -4911,7 +4912,7 @@
                             <thead>
                                 <tr>
                                     <th data-translate="date">Date</th>
-                                    <th data-translate="docNumber">DocNumber</th>
+                                    <th style="white-space:nowrap;" data-translate="docNumber">DocNumber</th>
                                     <th data-translate="title">Title</th>
                                     <th data-translate="sender" class="th-sender-col" style="display:none;">Sender</th>
                                     <th data-translate="recipient">Recipient</th>
@@ -4949,6 +4950,7 @@
                             <span id="receivedMemosCountBadge"
                                 style="font-family:'Noto Sans Thai',sans-serif; font-size:11px; font-weight:600; background:var(--surface); border:1px solid var(--border); border-radius:2px; padding:2px 8px; color:var(--ink-muted); margin-left:4px;"></span>
                         </div>
+                        <div id="memoTypeFilter-received" style="margin-left:auto; position:relative;"></div>
                         <div style="display:none; gap:10px;">
                             <button class="btn btn-ghost btn-sm" onclick="loadReceivedMemos()">
                                 <span class="material-symbols-outlined">refresh</span>
@@ -4967,7 +4969,7 @@
                             <thead>
                                 <tr>
                                     <th data-translate="date">Date</th>
-                                    <th style="width:5%" data-translate="docNumber">DocNumber</th>
+                                    <th style="width:5%;white-space:nowrap;" data-translate="docNumber">DocNumber</th>
                                     <th style="width:20%" data-translate="title">Title</th>
                                     <th data-translate="sender">Sender</th>
                                     <th style="width:15%" data-translate="recipient" class="th-recipient-col" style="display:none;">Recipient</th>
@@ -5005,6 +5007,7 @@
                             <span id="pendingApprovalsCountBadge"
                                 style="font-family:'Noto Sans Thai',sans-serif; font-size:11px; font-weight:600; background:var(--surface); border:1px solid var(--border); border-radius:2px; padding:2px 8px; color:var(--ink-muted); margin-left:4px;"></span>
                         </div>
+                        <div id="memoTypeFilter-pending" style="margin-left:auto; position:relative;"></div>
                         <button class="btn btn-ghost btn-sm" style="display:none;" onclick="loadPendingApprovals()">
                             <span class="material-symbols-outlined">refresh</span>
                             Refresh
@@ -5022,7 +5025,7 @@
                                     style="background: var(--surface); border-bottom: 2px solid var(--border); position: sticky; top: 0;">
                                     <tr>
                                         <th data-translate="date">Date</th>
-                                        <th data-translate="docNumber">DocNumber</th>
+                                        <th style="white-space:nowrap;" data-translate="docNumber">DocNumber</th>
                                         <th data-translate="title">Title</th>
                                         <th data-translate="sender">Sender</th>
                                         <th data-translate="recipient">Recipient</th>
@@ -7732,6 +7735,15 @@
                 enterBreakEven: "กรอกจุดคุ้มทุน...",
                 submitProject: "ส่งโครงการ",
                 fillEngineering: "กรอกข้อมูลวิศวกรรม",
+                memoTypeAll: "ทั้งหมด",
+                memoTypeGeneral: "Memo ทั่วไป",
+                memoTypeRD: "R&D Project",
+                memoTypeRawMat: "ขอวัตถุดิบ",
+                memoTypeSample: "ขอสินค้าตัวอย่าง",
+                memoTypePettyCash: "ใบสำคัญจ่ายเงินสดย่อย",
+                memoTypeReceiptCert: "ใบรับรองแทนใบเสร็จรับเงิน",
+                memoTypeOther: "อื่นๆ",
+                memoTypeFilterTitle: "กรองตามประเภท memo",
                 cancelEngineering: "ยกเลิกข้อมูลวิศวกรรม",
                 cancelEngineeringConfirm: "ยกเลิกข้อมูลวิศวกรรมที่กรอกไป? ข้อมูลจะถูกลบและสถานะจะกลับเป็น \"รอวิศวกร\" เพื่อกรอกใหม่",
                 cancelEngineeringSuccess: "ยกเลิกแล้ว สถานะกลับเป็นรอวิศวกร สามารถกรอกใหม่ได้",
@@ -8391,6 +8403,15 @@
                 enterBreakEven: "Enter break-even point...",
                 submitProject: "Submit Project",
                 fillEngineering: "Fill Engineering",
+                memoTypeAll: "All",
+                memoTypeGeneral: "General memo",
+                memoTypeRD: "R&D Project",
+                memoTypeRawMat: "Raw Material Request",
+                memoTypeSample: "Sample Product Request",
+                memoTypePettyCash: "Petty Cash Voucher",
+                memoTypeReceiptCert: "Receipt Certificate",
+                memoTypeOther: "Other",
+                memoTypeFilterTitle: "Filter by memo type",
                 cancelEngineering: "Cancel Engineering",
                 cancelEngineeringConfirm: "Cancel the submitted engineering data? The data will be deleted and the project returns to \"Waiting for engineer\".",
                 cancelEngineeringSuccess: "Cancelled. Status is back to waiting for engineer; you can fill it in again.",
@@ -14261,6 +14282,106 @@
             return JSON.stringify(content)
         }
 
+        // ── Memo type filter (general / R&D / raw material / sample / petty cash / receipt cert / other) ──
+        const MEMO_TYPE_FILTERS = [
+            { key: '', tKey: 'memoTypeAll', label: 'All' },
+            { key: 'general', tKey: 'memoTypeGeneral', label: 'General memo' },
+            { key: 'rd', tKey: 'memoTypeRD', label: 'R&D Project' },
+            { key: 'rawmat', tKey: 'memoTypeRawMat', label: 'Raw Material Request' },
+            { key: 'sample', tKey: 'memoTypeSample', label: 'Sample Product Request' },
+            { key: 'petty_cash', tKey: 'memoTypePettyCash', label: 'Petty Cash Voucher' },
+            { key: 'receipt_cert', tKey: 'memoTypeReceiptCert', label: 'Receipt Certificate' },
+            { key: 'other', tKey: 'memoTypeOther', label: 'Other' }
+        ]
+        const GENERAL_MEMO_PURPOSES = ['เพื่อโปรดทราบ', 'เพื่อโปรดดำเนินการ', 'เพื่อโปรดอนุมัติ', 'เพื่อโปรดพิจารณา', 'Memorandum']
+        const memoTypeFilters = { sent: '', received: '', pending: '' }
+
+        function getMemoCategory(memo) {
+            if (!memo) return 'other'
+            if (memo.isRDProject || memo.type === 'R&D Project') return 'rd'
+            if (memo.isRawMaterialRequest || memo.type === 'Raw Material Request') return 'rawmat'
+            if (memo.isSampleProductRequest || memo.type === 'Sample Product Request') return 'sample'
+            if (memo.formType === 'petty_cash' || memo.type === 'ใบสำคัญจ่ายเงินสดย่อย') return 'petty_cash'
+            if (memo.formType === 'receipt_cert' || memo.type === 'ใบรับรองแทนใบเสร็จรับเงิน') return 'receipt_cert'
+            if (!memo.type || GENERAL_MEMO_PURPOSES.includes(memo.type)) return 'general'
+            return 'other'
+        }
+
+        function getMemoCacheForView(viewKey) {
+            return viewKey === 'sent' ? cachedSentMemos : viewKey === 'received' ? cachedReceivedMemos : cachedPendingApprovals
+        }
+
+        // Apply the selected type; if that type no longer exists in the list, fall back to "all"
+        function applyMemoTypeFilter(memos, viewKey) {
+            const f = memoTypeFilters[viewKey]
+            if (!f) return memos
+            if (!getMemoCacheForView(viewKey).some(m => getMemoCategory(m) === f)) {
+                memoTypeFilters[viewKey] = ''
+                return memos
+            }
+            return memos.filter(m => getMemoCategory(m) === f)
+        }
+
+        // Filter icon + dropdown; only lists the memo types present in the current list
+        function renderMemoTypeFilterBar(viewKey) {
+            const el = document.getElementById('memoTypeFilter-' + viewKey)
+            if (!el) return
+            const t = translations[currentLanguage] || {}
+            const cache = getMemoCacheForView(viewKey)
+            if (cache.length === 0) { el.innerHTML = ''; return }
+
+            const counts = {}
+            cache.forEach(m => { const c = getMemoCategory(m); counts[c] = (counts[c] || 0) + 1 })
+            const current = memoTypeFilters[viewKey]
+            const labelOf = f => t[f.tKey] || f.label
+            const currentDef = MEMO_TYPE_FILTERS.find(f => f.key === current)
+            const wasOpen = !!el.querySelector('.memo-type-menu')
+
+            const options = MEMO_TYPE_FILTERS
+                .filter(f => f.key === '' || counts[f.key])
+                .map(f => {
+                    const n = f.key === '' ? cache.length : counts[f.key]
+                    const selected = current === f.key
+                    return `<button type="button" onclick="setMemoTypeFilter('${viewKey}', '${f.key}')"
+                        style="display:flex; align-items:center; gap:8px; width:100%; padding:8px 14px; border:none; background:${selected ? 'var(--surface)' : 'transparent'}; color:var(--ink); font-family:inherit; font-size:13px; font-weight:${selected ? 600 : 400}; cursor:pointer; text-align:left; white-space:nowrap;">
+                        <span class="material-symbols-outlined" style="font-size:16px; width:16px; color:var(--accent); visibility:${selected ? 'visible' : 'hidden'};">check</span>
+                        <span style="flex:1;">${escHtml(labelOf(f))}</span>
+                        <span style="color:var(--ink-muted); font-size:12px;">${n}</span>
+                    </button>`
+                }).join('')
+
+            el.innerHTML = `
+                <button type="button" onclick="toggleMemoTypeMenu('${viewKey}', event)" title="${escHtml(t['memoTypeFilterTitle'] || 'Filter by memo type')}"
+                    style="display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border:1px solid ${current ? 'var(--accent)' : 'var(--border)'}; border-radius:var(--radius); background:var(--surface); color:var(--ink); font-family:inherit; font-size:12px; cursor:pointer;">
+                    <span class="material-symbols-outlined" style="font-size:18px; color:${current ? 'var(--accent)' : 'var(--ink-muted)'};">filter_list</span>
+                    ${current && currentDef ? `<span style="font-weight:600;">${escHtml(labelOf(currentDef))}</span>` : ''}
+                </button>
+                <div class="memo-type-menu" style="display:${wasOpen ? 'block' : 'none'}; position:absolute; right:0; top:calc(100% + 6px); z-index:50; min-width:220px; background:#fff; border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow-lg, 0 6px 20px rgba(0,0,0,.12)); padding:4px 0;">
+                    ${options}
+                </div>`
+        }
+
+        function toggleMemoTypeMenu(viewKey, ev) {
+            if (ev) ev.stopPropagation()
+            const menu = document.querySelector('#memoTypeFilter-' + viewKey + ' .memo-type-menu')
+            if (!menu) return
+            const open = menu.style.display !== 'block'
+            document.querySelectorAll('.memo-type-menu').forEach(m => m.style.display = 'none')
+            menu.style.display = open ? 'block' : 'none'
+        }
+
+        document.addEventListener('click', () => {
+            document.querySelectorAll('.memo-type-menu').forEach(m => m.style.display = 'none')
+        })
+
+        function setMemoTypeFilter(viewKey, key) {
+            memoTypeFilters[viewKey] = key
+            document.querySelectorAll('.memo-type-menu').forEach(m => m.style.display = 'none')
+            if (viewKey === 'sent') filterAndRenderSentMemos()
+            else if (viewKey === 'received') filterAndRenderReceivedMemos()
+            else filterAndRenderPendingApprovals()
+        }
+
         // Filter and render sent memos
         function filterAndRenderSentMemos() {
             const query = getSearchQuery()
@@ -14412,6 +14533,9 @@
 
         // ── Render Sent Memos (from cache) ──────────────
         function renderSentMemos(memos) {
+            // Memo type filter applies wherever the list is rendered
+            memos = applyMemoTypeFilter(memos, 'sent')
+            renderMemoTypeFilterBar('sent')
             const tbody = document.getElementById('sentMemosTbody')
             const badge = document.getElementById('sentMemosCountBadge')
             const statusEl = document.getElementById('sentMemosStatus')
@@ -14515,7 +14639,7 @@
                             <span style="font-size:11px;">${timeStr}</span>
                         </span>
                     </td>
-                    <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);">
+                    <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap;">
                         ${memo.documentNo || memo.docNumber || '—'}
                     </td>
                     <td data-label="Title">
@@ -14667,6 +14791,9 @@
 
         // ── Render Received Memos (from cache) ──────────────
         function renderReceivedMemos(memos) {
+            // Memo type filter applies wherever the list is rendered
+            memos = applyMemoTypeFilter(memos, 'received')
+            renderMemoTypeFilterBar('received')
             const tbody = document.getElementById('receivedMemosTbody')
             const badge = document.getElementById('receivedMemosCountBadge')
             const statusEl = document.getElementById('receivedMemosStatus')
@@ -14859,7 +14986,7 @@
 
                 rows += `<tr style="cursor: pointer;" onclick="openMemoDetail(${memoJson})">
           <td data-label="Date" style="font-size:12px;"><span style="color:var(--ink-muted);">${dateStr}<br><span style="font-size:11px;">${timeStr}</span></span></td>
-          <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);">${memo.documentNo || memo.docNumber || '—'}</td>
+          <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap;">${memo.documentNo || memo.docNumber || '—'}</td>
           <td data-label="Title"><div style="font-weight:500;">${titleDisplay}</div>${acknowledgedInfo}</td>
           <td data-label="Sender" style="font-size:12px;color:var(--ink-muted);">${escHtml(senderName)}</td>
           <td data-label="Recipients" class="td-recipient-col" style="font-size:12px;color:var(--ink-muted);display:none;">
@@ -14898,6 +15025,9 @@
 
         // ── Render Pending Approvals (from cache) ──────────────
         function renderPendingApprovals(memos) {
+            // Memo type filter applies wherever the list is rendered
+            memos = applyMemoTypeFilter(memos, 'pending')
+            renderMemoTypeFilterBar('pending')
             const tbody = document.getElementById('pendingApprovalsTbody')
             const badge = document.getElementById('pendingApprovalsCountBadge')
             const statusEl = document.getElementById('pendingApprovalsStatus')
@@ -14937,7 +15067,7 @@
                         <span style="font-size:11px;">${timeStr}</span>
                       </span>
                     </td>
-                    <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);">
+                    <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap;">
                         ${memo.documentNo || memo.docNumber || '—'}
                     </td>
                     <td data-label="Title" style="padding: 12px;">
