@@ -19241,13 +19241,8 @@ document.addEventListener('click', function (e) {
             const file = event.target.files?.[0]
             if (!file) return
 
-            if (file.size > 5 * 1024 * 1024) {
-                showStatus('signatureUploadStatus', 'error', 'File size too large (max 5MB)', 'uploadFailed')
-                return
-            }
-
             const formData = new FormData()
-            formData.append('file', file)
+            formData.append('file', await compressImageFile(file))
             formData.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset)
             formData.append('folder', 'signature')
             formData.append('resource_type', 'image')
@@ -21637,6 +21632,97 @@ document.addEventListener('click', function (e) {
             folder: "MEMO"
         };
 
+        // ── Client-side image compression (runs before every image upload to Cloudinary) ──
+        // Balanced strategy:
+        //   * originals under 400 KB are left untouched (little detail to spare)
+        //   * every other image is fitted into 2048px on its longest side (same for all, so detail stays consistent)
+        //   * target output size grows with the original but is capped:  clamp(45% of original, 400 KB .. 1.2 MB)
+        //   * quality starts at 0.88 and steps down only until the target is met, never below 0.65,
+        //     so a big original is never crushed just to hit a number
+        // PNG is kept only when it has transparency. GIF/SVG untouched. Falls back to the original file on any error
+        // or if the result is not smaller.
+        const IMAGE_COMPRESS = {
+            skipBelow: 400 * 1024,
+            maxDim: 2048,
+            targetRatio: 0.45,
+            minTarget: 400 * 1024,
+            maxTarget: 1.2 * 1024 * 1024,
+            qualityStart: 0.88,
+            qualityFloor: 0.65,
+            qualityStep: 0.04
+        }
+
+        async function compressImageFile(file) {
+            try {
+                if (!file || !file.type || !file.type.startsWith('image/')) return file
+                if (/gif|svg/i.test(file.type)) return file
+                const C = IMAGE_COMPRESS
+                if (file.size < C.skipBelow) return file
+
+                const url = URL.createObjectURL(file)
+                let img
+                try {
+                    img = await new Promise((resolve, reject) => {
+                        const im = new Image()
+                        im.onload = () => resolve(im)
+                        im.onerror = reject
+                        im.src = url
+                    })
+                } finally {
+                    URL.revokeObjectURL(url)
+                }
+
+                const w0 = img.naturalWidth, h0 = img.naturalHeight
+                if (!w0 || !h0) return file
+                const scale = Math.min(1, C.maxDim / Math.max(w0, h0))
+                const w = Math.max(1, Math.round(w0 * scale))
+                const h = Math.max(1, Math.round(h0 * scale))
+
+                // PNG stays PNG only when it really has transparency (e.g. signatures)
+                let outType = 'image/jpeg'
+                if (file.type === 'image/png') {
+                    const probe = document.createElement('canvas')
+                    const pw = Math.min(w, 256), ph = Math.min(h, 256)
+                    probe.width = pw; probe.height = ph
+                    const pctx = probe.getContext('2d')
+                    pctx.drawImage(img, 0, 0, pw, ph)
+                    const px = pctx.getImageData(0, 0, pw, ph).data
+                    for (let i = 3; i < px.length; i += 4) {
+                        if (px[i] < 255) { outType = 'image/png'; break }
+                    }
+                }
+
+                const canvas = document.createElement('canvas')
+                canvas.width = w; canvas.height = h
+                const ctx = canvas.getContext('2d')
+                if (outType === 'image/jpeg') {
+                    ctx.fillStyle = '#ffffff'
+                    ctx.fillRect(0, 0, w, h)
+                }
+                ctx.drawImage(img, 0, 0, w, h)
+
+                const encode = q => new Promise(resolve => canvas.toBlob(resolve, outType, q))
+                let blob
+                if (outType === 'image/png') {
+                    blob = await encode()   // PNG is lossless: resizing is the only reduction
+                } else {
+                    const target = Math.min(C.maxTarget, Math.max(C.minTarget, file.size * C.targetRatio))
+                    for (let q = C.qualityStart; q >= C.qualityFloor - 1e-6; q -= C.qualityStep) {
+                        blob = await encode(q)
+                        if (blob && blob.size <= target) break
+                    }
+                }
+                if (!blob || blob.size >= file.size) return file
+
+                const base = (file.name || 'image').replace(/\.[^.]+$/, '')
+                const ext = outType === 'image/png' ? 'png' : 'jpg'
+                return new File([blob], `${base}.${ext}`, { type: outType, lastModified: Date.now() })
+            } catch (e) {
+                console.warn('Image compression failed, uploading original:', e)
+                return file
+            }
+        }
+
         let memoImageUrls = [];
         let rdProjectImageUrls = [];
         let rawMatImageUrls = [];
@@ -21655,12 +21741,6 @@ document.addEventListener('click', function (e) {
                     continue;
                 }
 
-                // Validate file size (max 5MB per file)
-                if (file.size > 5 * 1024 * 1024) {
-                    showStatus('statusSingleSend', `"${file.name}" exceeds 5MB limit`, 'error');
-                    continue;
-                }
-
                 filesToUpload.push(file);
             }
 
@@ -21676,7 +21756,7 @@ document.addEventListener('click', function (e) {
             try {
                 for (const file of filesToUpload) {
                     const formData = new FormData();
-                    formData.append('file', file);
+                    formData.append('file', await compressImageFile(file));
                     formData.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset);
                     formData.append('folder', CLOUDINARY_CONFIG.folder);
                     formData.append('resource_type', 'auto');
@@ -21807,11 +21887,6 @@ document.addEventListener('click', function (e) {
                     continue;
                 }
 
-                if (file.size > 5 * 1024 * 1024) {
-                    showStatus('statusRDProject', `"${file.name}" exceeds 5MB limit`, 'error');
-                    continue;
-                }
-
                 filesToUpload.push(file);
             }
 
@@ -21826,7 +21901,7 @@ document.addEventListener('click', function (e) {
             try {
                 for (const file of filesToUpload) {
                     const formData = new FormData();
-                    formData.append('file', file);
+                    formData.append('file', await compressImageFile(file));
                     formData.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset);
                     formData.append('folder', CLOUDINARY_CONFIG.folder);
                     formData.append('resource_type', 'auto');
@@ -21953,11 +22028,6 @@ document.addEventListener('click', function (e) {
                     continue;
                 }
 
-                if (file.size > 5 * 1024 * 1024) {
-                    showStatus('statusRawMat', `"${file.name}" exceeds 5MB limit`, 'error');
-                    continue;
-                }
-
                 filesToUpload.push(file);
             }
 
@@ -21972,7 +22042,7 @@ document.addEventListener('click', function (e) {
             try {
                 for (const file of filesToUpload) {
                     const formData = new FormData();
-                    formData.append('file', file);
+                    formData.append('file', await compressImageFile(file));
                     formData.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset);
                     formData.append('folder', CLOUDINARY_CONFIG.folder);
                     formData.append('resource_type', 'auto');
@@ -22680,7 +22750,7 @@ document.addEventListener('click', function (e) {
             for (let file of files) {
                 try {
                     const formData = new FormData()
-                    formData.append('file', file)
+                    formData.append('file', await compressImageFile(file))
                     formData.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset)
 
                     const xhr = new XMLHttpRequest()
