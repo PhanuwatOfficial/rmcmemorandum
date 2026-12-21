@@ -4099,6 +4099,28 @@ app.post("/memo/acknowledge/:memoId", verifyToken, async (req, res) => {
         }
       }
 
+      // CC memos: store the CC recipient's feedback on their own copy and on the CC sender's record
+      // (each CC recipient has its own memoKey, so only these two records carry it)
+      if (feedback && isCCMemo) {
+        const ccFeedbackData = {
+          feedback: feedback,
+          feedbackAt: new Date().toISOString(),
+          feedbackBy: req.userId,
+          feedbackByName: `${currentUser.name} ${currentUser.surname}`
+        }
+        const ccSentRecord = await firebase_get(`sent_memos/${actualSenderId}/${memoId}`)
+        if (ccSentRecord) {
+          if (!ccSentRecord.acknowledgmentFeedback) ccSentRecord.acknowledgmentFeedback = {}
+          ccSentRecord.acknowledgmentFeedback[req.userId] = ccFeedbackData
+          await firebase_set(`sent_memos/${actualSenderId}/${memoId}`, ccSentRecord)
+        }
+        if (receivedMemo) {
+          if (!receivedMemo.acknowledgmentFeedback) receivedMemo.acknowledgmentFeedback = {}
+          receivedMemo.acknowledgmentFeedback[req.userId] = ccFeedbackData
+          await firebase_set(`received_memos/${req.userId}/${memoId}`, receivedMemo)
+        }
+      }
+
       // For CC memos, notify the person who CC'd it; for regular memos, notify the original sender
       const notificationRecipient = isCCMemo ? actualSenderId : actualSenderId
 
