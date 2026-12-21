@@ -1404,37 +1404,9 @@ app.get("/api/memo/:memoId", verifyToken, async (req, res) => {
 app.get("/next-doc-number", verifyToken, async (req, res) => {
   try {
     const currentYear = new Date().getFullYear().toString().slice(-2) // Get last 2 digits of year
-
-    // Single cached read of the whole sent_memos node (was: one full download per user on every call)
-    const allSent = await firebase_get_cached('sent_memos', 60000)
-    const allMemos = []
-    if (allSent && typeof allSent === 'object') {
-      for (const userMemos of Object.values(allSent)) {
-        if (userMemos && typeof userMemos === 'object') allMemos.push(...Object.values(userMemos))
-      }
-    }
-
-    // Filter memos from current year that have a docNumber
-    const currentYearMemos = allMemos.filter(memo => {
-      if (!memo || !memo.docNumber) return false
-      const memoYear = memo.docNumber.split('-')[0]
-      return memoYear === currentYear
-    })
-
-    let nextNumber = 1
-    if (currentYearMemos.length > 0) {
-      // Extract the number part from memos
-      const docNumbers = currentYearMemos.map(memo => {
-        const parts = memo.docNumber.split('-')
-        return parseInt(parts[1]) || 0
-      })
-      const maxNumber = Math.max(...docNumbers)
-      nextNumber = maxNumber + 1
-    }
-
-    const docNumber = `${currentYear}-${String(nextNumber).padStart(4, '0')}`
-
-    res.json({ docNumber })
+    // Highest number used by any sender, or already reserved (final number is fixed when the memo is sent)
+    const maxNumber = await getMaxDocNumberInSeries(currentYear)
+    res.json({ docNumber: `${currentYear}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -1458,23 +1430,7 @@ app.get("/next-form-number", verifyToken, async (req, res) => {
 
     const yy = new Date().getFullYear().toString().slice(-2)
     const prefixYear = `${cfg.prefix}${yy}`
-
-    // Single cached read of the whole sent_memos node (cache is invalidated on every write)
-    const allSent = await firebase_get_cached('sent_memos', 60000)
-
-    let maxNumber = 0
-    if (allSent && typeof allSent === 'object') {
-      for (const userMemos of Object.values(allSent)) {
-        if (!userMemos || typeof userMemos !== 'object') continue
-        for (const memo of Object.values(userMemos)) {
-          if (!memo || memo.formType !== formType || !memo.docNumber) continue
-          const parts = String(memo.docNumber).split('-')
-          if (parts[0] !== prefixYear) continue
-          const n = parseInt(parts[1]) || 0
-          if (n > maxNumber) maxNumber = n
-        }
-      }
-    }
+    const maxNumber = await getMaxDocNumberInSeries(prefixYear, memo => memo.formType === formType)
 
     res.json({ docNumber: `${prefixYear}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
@@ -1485,52 +1441,9 @@ app.get("/next-form-number", verifyToken, async (req, res) => {
 // ── Get Next R&D Project Number (P26-0001 format) ──────────────────────
 app.get("/next-rdproject-number", verifyToken, async (req, res) => {
   try {
-    const currentYear = new Date().getFullYear().toString().slice(-2) // Get last 2 digits of year
-
-    // Get all users to scan through their sent_memos for R&D projects
-    const allUsersData = await firebase_get_cached('users', 60000)
-
-    const allRDProjects = []
-
-    // Scan through each user's sent memos
-    if (allUsersData && typeof allUsersData === 'object') {
-      for (let userId in allUsersData) {
-        try {
-          const sentMemosData = await firebase_get(`sent_memos/${userId}`)
-          if (sentMemosData && typeof sentMemosData === 'object') {
-            const memos = Object.values(sentMemosData)
-            // Filter only R&D Project memos
-            const rdProjects = memos.filter(memo => memo.isRDProject)
-            allRDProjects.push(...rdProjects)
-          }
-        } catch (err) {
-          // User has no memos yet, continue
-          continue
-        }
-      }
-    }
-
-    // Filter R&D projects from current year that have a docNumber (project number)
-    const currentYearProjects = allRDProjects.filter(project => {
-      if (!project.docNumber) return false
-      const projectYear = project.docNumber.replace(/[^0-9]/g, '').substring(0, 2)
-      return projectYear === currentYear
-    })
-
-    let nextNumber = 1
-    if (currentYearProjects.length > 0) {
-      // Extract the number part from project numbers (P26-0001 format)
-      const projectNumbers = currentYearProjects.map(project => {
-        const match = project.docNumber.match(/(\d+)$/)
-        return match ? parseInt(match[1]) : 0
-      })
-      const maxNumber = Math.max(...projectNumbers)
-      nextNumber = maxNumber + 1
-    }
-
-    const projectNumber = `P${currentYear}-${String(nextNumber).padStart(4, '0')}`
-
-    res.json({ projectNumber })
+    const yy = new Date().getFullYear().toString().slice(-2)
+    const maxNumber = await getMaxDocNumberInSeries(`P${yy}`, memo => memo.isRDProject)
+    res.json({ projectNumber: `P${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -1539,52 +1452,9 @@ app.get("/next-rdproject-number", verifyToken, async (req, res) => {
 // ── RAW MATERIAL REQUEST NUMBER ENDPOINT ──
 app.get("/next-rawmat-number", verifyToken, async (req, res) => {
   try {
-    const currentYear = new Date().getFullYear().toString().slice(-2) // Get last 2 digits of year
-
-    // Get all users to scan through their received_memos for Raw Material Requests
-    const allUsersData = await firebase_get_cached('users', 60000)
-
-    const allRawMatRequests = []
-
-    // Scan through each user's received memos
-    if (allUsersData && typeof allUsersData === 'object') {
-      for (let userId in allUsersData) {
-        try {
-          const receivedMemosData = await firebase_get(`received_memos/${userId}`)
-          if (receivedMemosData && typeof receivedMemosData === 'object') {
-            const memos = Object.values(receivedMemosData)
-            // Filter only Raw Material Request memos
-            const rawMatRequests = memos.filter(memo => memo.isRawMaterialRequest)
-            allRawMatRequests.push(...rawMatRequests)
-          }
-        } catch (err) {
-          // User has no memos yet, continue
-          continue
-        }
-      }
-    }
-
-    // Filter requests from current year that have a documentNo (document number)
-    const currentYearRequests = allRawMatRequests.filter(request => {
-      if (!request.documentNo) return false
-      const requestYear = request.documentNo.replace(/[^0-9]/g, '').substring(0, 2)
-      return requestYear === currentYear
-    })
-
-    let nextNumber = 1
-    if (currentYearRequests.length > 0) {
-      // Extract the number part from document numbers (R26-0001 format)
-      const docNumbers = currentYearRequests.map(request => {
-        const match = request.documentNo.match(/(\d+)$/)
-        return match ? parseInt(match[1]) : 0
-      })
-      const maxNumber = Math.max(...docNumbers)
-      nextNumber = maxNumber + 1
-    }
-
-    const documentNumber = `R${currentYear}-${String(nextNumber).padStart(4, '0')}`
-
-    res.json({ number: documentNumber })
+    const yy = new Date().getFullYear().toString().slice(-2)
+    const maxNumber = await getMaxDocNumberInSeries(`R${yy}`, memo => memo.isRawMaterialRequest)
+    res.json({ number: `R${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -2338,67 +2208,88 @@ app.delete("/admin/memo-approvers/:approverId", verifyToken, async (req, res) =>
 
 // Helper function to resolve DocNumber conflicts
 // If the provided docNumber already exists in sent_memos, generate the next available one
+// ── Document number reservation ─────────────────────────────────────────────
+// Numbers are reserved atomically in doc_numbers/{series}/{n} (series = prefix + 2-digit year,
+// e.g. "26", "PC26"). A reservation is written with "if-match: null_etag", which Firebase only
+// accepts when the location is still empty (HTTP 412 otherwise), so two senders can never get the
+// same number, even if both loaded the compose page with the same "next number".
+const DOC_NUMBER_RE = /^([A-Za-z]*\d{2})-(\d+)$/
+
+async function firebase_claim_if_absent(path, value) {
+  const url = `${FIREBASE_DB_URL}/${path}.json?print=silent`
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "if-match": "null_etag" },
+    body: JSON.stringify(value)
+  })
+  if (response.status === 412) return false          // already reserved by someone else
+  if (!response.ok) throw new Error(`Firebase claim failed: ${response.status} ${response.statusText}`)
+  // Belt and braces: read it back, so a backend that ignored the precondition cannot hand out the same number twice
+  const check = await firebase_raw_get(path)
+  return check === value
+}
+
+// Highest number already used in a series: existing memos (any sender) and reservations
+async function getMaxDocNumberInSeries(series, filter) {
+  let max = 0
+  const allSent = await firebase_get_cached('sent_memos', 5000)
+  if (allSent && typeof allSent === 'object') {
+    for (const userMemos of Object.values(allSent)) {
+      if (!userMemos || typeof userMemos !== 'object') continue
+      for (const memo of Object.values(userMemos)) {
+        if (!memo || typeof memo !== 'object') continue
+        const dn = memo.docNumber || memo.documentNo
+        if (!dn || (filter && !filter(memo))) continue
+        const m = DOC_NUMBER_RE.exec(String(dn))
+        if (m && m[1] === series) max = Math.max(max, parseInt(m[2], 10) || 0)
+      }
+    }
+  }
+  try {
+    const claimed = await firebase_raw_get(`doc_numbers/${series}`)
+    if (claimed && typeof claimed === 'object') {
+      for (const k of Object.keys(claimed)) max = Math.max(max, parseInt(k, 10) || 0)
+    }
+  } catch (e) { /* reservations are an extra safeguard only */ }
+  return max
+}
+
+async function docNumberUsedByAnyone(docNumber) {
+  const allSent = await firebase_get_cached('sent_memos', 5000)
+  if (allSent && typeof allSent === 'object') {
+    for (const userMemos of Object.values(allSent)) {
+      if (!userMemos || typeof userMemos !== 'object') continue
+      for (const memo of Object.values(userMemos)) {
+        if (memo && (memo.docNumber === docNumber || memo.documentNo === docNumber)) return true
+      }
+    }
+  }
+  return false
+}
+
+// Returns the number the memo will really use: the requested one if free, otherwise the next free one
 async function resolveDocNumberConflict(docNumber, senderUserId) {
   if (!docNumber) return docNumber
+  const m = DOC_NUMBER_RE.exec(String(docNumber))
+  if (!m) return docNumber            // unknown format: leave untouched
+
+  const series = m[1]
+  const width = m[2].length
+  let n = parseInt(m[2], 10) || 0
+  const claimId = `${senderUserId || 'system'}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
 
   try {
-    // Get all sent memos for this user to check for conflicts
-    const sentMemosData = await firebase_get(`sent_memos/${senderUserId}`)
-
-    if (!sentMemosData || typeof sentMemosData !== 'object') {
-      // No conflict - this docNumber is available
-      return docNumber
-    }
-
-    // Check if this exact docNumber exists
-    let currentDocNumber = docNumber
-    let docNumberExists = false
-
-    for (const memoId in sentMemosData) {
-      const memo = sentMemosData[memoId]
-      if (memo.docNumber === currentDocNumber) {
-        docNumberExists = true
-        break
-      }
-    }
-
-    if (!docNumberExists) {
-      return currentDocNumber
-    }
-
-    // Conflict exists - find the next available number
-    const parts = docNumber.split('-')
-    const year = parts[0]
-    let nextNumber = parseInt(parts[1]) || 0
-
-    // Keep incrementing until we find an available number
-    while (true) {
-      nextNumber++
-      currentDocNumber = `${year}-${String(nextNumber).padStart(4, '0')}`
-
-      let stillExists = false
-      for (const memoId in sentMemosData) {
-        const memo = sentMemosData[memoId]
-        if (memo.docNumber === currentDocNumber) {
-          stillExists = true
-          break
-        }
-      }
-
-      if (!stillExists) {
-        return currentDocNumber
-      }
-
-      // Safety check to prevent infinite loops
-      if (nextNumber > 9999) {
-        console.error('❌ DocNumber overflow - could not find available number')
-        return docNumber
+    for (let tries = 0; tries < 500; tries++, n++) {
+      const candidate = `${series}-${String(n).padStart(Math.max(width, 4), '0')}`
+      if (await docNumberUsedByAnyone(candidate)) continue
+      if (await firebase_claim_if_absent(`doc_numbers/${series}/${String(n).padStart(Math.max(width, 4), '0')}`, claimId)) {
+        return candidate
       }
     }
   } catch (err) {
-    console.error('Error resolving DocNumber conflict:', err)
-    return docNumber
+    console.error('Error reserving DocNumber:', err)
   }
+  return docNumber
 }
 
 // Send memo (now with approval workflow)
@@ -2439,6 +2330,10 @@ app.post("/send", async (req, res) => {
     if (docNumber && senderUserId) {
       resolvedDocNumber = await resolveDocNumberConflict(docNumber, senderUserId)
     }
+    // Forms (petty cash / receipt cert) print their number inside the text: keep it in sync if the number changed
+    const memoContent = (docNumber && resolvedDocNumber !== docNumber && typeof content === 'string')
+      ? content.split(docNumber).join(resolvedDocNumber)
+      : content
     // Get sender information if senderUserId is provided
     let senderName = 'System'
     if (senderUserId) {
@@ -2500,7 +2395,7 @@ app.post("/send", async (req, res) => {
       memoId,
       title,
       type,
-      content,
+      content: memoContent,
       docNumber: resolvedDocNumber || '',
       ...(formType && formData ? { formType, formData } : {}),
       imageUrls: finalImageUrls && finalImageUrls.length > 0 ? finalImageUrls : null,
@@ -2776,7 +2671,7 @@ app.post("/send", async (req, res) => {
 
       // Log memo creation (pending approval)
       addLog('info', 'Send memo', { title, type, recipientUserId: actualRecipientUserId, senderName, approverCount: memoApprovers.length })
-      return res.json({ status: "Memo created - pending approval", memoId, approverCount: memoApprovers.length })
+      return res.json({ status: "Memo created - pending approval", memoId, approverCount: memoApprovers.length, docNumber: resolvedDocNumber || '' })
     }
 
     // No approvers found - send directly (without approval)
@@ -2956,7 +2851,7 @@ app.post("/send", async (req, res) => {
     }
 
     addLog('info', 'Send memo', { title, type, recipientUserId: actualRecipientUserId, senderName })
-    res.json({ status: "sent", memoId })
+    res.json({ status: "sent", memoId, docNumber: resolvedDocNumber || '' })
 
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -6658,8 +6553,10 @@ app.post("/api/rdproject", verifyToken, async (req, res) => {
     }
 
     // Extract R&D project form data from request
-    const { projectNumber, projectName, division, purpose, specification, conditions, shopName,
+    let { projectNumber, projectName, division, purpose, specification, conditions, shopName,
       productSample, targetCustomer, customerAddress, monthlyQuantity, salesPrice, revenue, terms, imageUrl, imageUrls, fileUrl, fileUrls } = req.body
+    // Reserve the project number atomically (a number already taken by another request is replaced by the next free one)
+    if (projectNumber) projectNumber = await resolveDocNumberConflict(projectNumber, initiatorUserId)
     
     // Support both old format (imageUrl) and new format (imageUrls)
     const finalImageUrls = imageUrls || (imageUrl ? [imageUrl] : [])
@@ -6908,6 +6805,7 @@ app.post("/api/rdproject", verifyToken, async (req, res) => {
       status: "R&D Project created successfully",
       memoId,
       stage: 'marketing_pending',
+      projectNumber: projectNumber || '',
       message: `Project submitted to ${approverName} for marketing review`
     })
   } catch (err) {
@@ -6926,8 +6824,9 @@ app.post("/api/rawmat", verifyToken, async (req, res) => {
     }
 
     // Extract data from request (approvers are now from admin config, not request body)
-    const { documentNo, projectName, purpose, supplierName, supplierContact,
+    let { documentNo, projectName, purpose, supplierName, supplierContact,
       materialName, quantity, lot, price, moq, description, imageUrl, imageUrls, fileUrl, fileUrls } = req.body
+    if (documentNo) documentNo = await resolveDocNumberConflict(documentNo, initiatorUserId)
     
     // Support both old format (imageUrl) and new format (imageUrls)
     const finalImageUrls = imageUrls || (imageUrl ? [imageUrl] : [])
@@ -9226,43 +9125,9 @@ app.post("/api/rdproject/:projectId/approve", verifyToken, async (req, res) => {
 // ── SAMPLE PRODUCT REQUEST NUMBER ENDPOINT ──
 app.get("/next-sample-prod-number", verifyToken, async (req, res) => {
   try {
-    const currentYear = new Date().getFullYear().toString().slice(-2)
-    const allUsersData = await firebase_get_cached('users', 60000)
-    const allRequests = []
-
-    if (allUsersData && typeof allUsersData === 'object') {
-      for (let userId in allUsersData) {
-        try {
-          const sentMemosData = await firebase_get(`sent_memos/${userId}`)
-          if (sentMemosData && typeof sentMemosData === 'object') {
-            const memos = Object.values(sentMemosData)
-            const sampleRequests = memos.filter(memo => memo.isSampleProductRequest)
-            allRequests.push(...sampleRequests)
-          }
-        } catch (err) {
-          continue
-        }
-      }
-    }
-
-    const currentYearRequests = allRequests.filter(request => {
-      if (!request.documentNo) return false
-      const requestYear = request.documentNo.replace(/[^0-9]/g, '').substring(0, 2)
-      return requestYear === currentYear
-    })
-
-    let nextNumber = 1
-    if (currentYearRequests.length > 0) {
-      const docNumbers = currentYearRequests.map(request => {
-        const match = request.documentNo.match(/(\d+)$/)
-        return match ? parseInt(match[1]) : 0
-      })
-      const maxNumber = Math.max(...docNumbers)
-      nextNumber = maxNumber + 1
-    }
-
-    const documentNumber = `S${currentYear}-${String(nextNumber).padStart(4, '0')}`
-    res.json({ docNumber: documentNumber })
+    const yy = new Date().getFullYear().toString().slice(-2)
+    const maxNumber = await getMaxDocNumberInSeries(`S${yy}`, memo => memo.isSampleProductRequest || memo.type === 'Sample Product Request')
+    res.json({ docNumber: `S${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -9278,7 +9143,8 @@ app.post("/api/sample-product-request", verifyToken, async (req, res) => {
       return res.status(404).json({ error: "User not found" })
     }
 
-    const { documentNo, purpose, customerName, requiredDate, productType, items, remarks, imageUrls, fileUrls } = req.body
+    let { documentNo, purpose, customerName, requiredDate, productType, items, remarks, imageUrls, fileUrls } = req.body
+    if (documentNo) documentNo = await resolveDocNumberConflict(documentNo, initiatorUserId)
 
     if (!documentNo || !purpose || !requiredDate || !productType) {
       return res.status(400).json({ error: "Missing required fields" })

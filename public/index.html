@@ -12381,6 +12381,10 @@
                     if (res.ok) {
                         const responseData = await res.json()
                         sentMemoId = responseData.memoId
+                        // The server reserves the final number when sending; tell the user if it differs from the one shown while composing
+                        if (responseData.docNumber && currentDocNumber && responseData.docNumber !== currentDocNumber) {
+                            try { alert(`เลขเอกสารที่แสดงตอนเขียน (${currentDocNumber}) ถูกใช้ไปแล้ว ระบบจึงออกเลขใหม่ให้: ${responseData.docNumber}`) } catch (e) {}
+                        }
                         totalSuccessCount = recipients.length
                         recipients.forEach(recipient => {
                             const recipientName = recipientNameMap[recipient.id] || 'Unknown'
@@ -12837,6 +12841,12 @@
                 })
 
                 if (response.ok) {
+                    try {
+                        const rdResult = await response.clone().json()
+                        if (rdResult.projectNumber && projectData.projectNumber && rdResult.projectNumber !== projectData.projectNumber) {
+                            alert(`เลขที่โครงการที่แสดงตอนกรอก (${projectData.projectNumber}) ถูกใช้ไปแล้ว ระบบจึงออกเลขใหม่ให้: ${rdResult.projectNumber}`)
+                        }
+                    } catch (e) {}
                     setStatus('statusRDProject', 'success', 'check_circle', 'R&D Project submitted successfully!')
                     clearRDProject()
                     
@@ -13680,6 +13690,9 @@
                 }
                 
                 const result = await res.json()
+                if (result.documentNo && requestData.documentNo && result.documentNo !== requestData.documentNo) {
+                    try { alert(`เลขที่เอกสารที่แสดงตอนกรอก (${requestData.documentNo}) ถูกใช้ไปแล้ว ระบบจึงออกเลขใหม่ให้: ${result.documentNo}`) } catch (e) {}
+                }
                 showStatus('statusRawMat', 'success', 'Raw material request submitted successfully!')
                 clearRawMaterialRequest()
                 
@@ -23090,6 +23103,12 @@ document.addEventListener('click', function (e) {
                     throw new Error(errorData.error || 'Failed to submit request')
                 }
 
+                try {
+                    const sampleResult = await res.json()
+                    if (sampleResult.documentNo && requestData.documentNo && sampleResult.documentNo !== requestData.documentNo) {
+                        alert(`เลขที่เอกสารที่แสดงตอนกรอก (${requestData.documentNo}) ถูกใช้ไปแล้ว ระบบจึงออกเลขใหม่ให้: ${sampleResult.documentNo}`)
+                    }
+                } catch (e) {}
                 setStatus('statusSampleProd', 'success', 'check_circle', 'Sample product request submitted successfully!')
                 clearSampleProductRequest()
 
