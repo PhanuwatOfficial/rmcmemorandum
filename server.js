@@ -1403,7 +1403,7 @@ app.get("/api/memo/:memoId", verifyToken, async (req, res) => {
 // Get next document number (format: YY-0001)
 app.get("/next-doc-number", verifyToken, async (req, res) => {
   try {
-    const currentYear = new Date().getFullYear().toString().slice(-2) // Get last 2 digits of year
+    const currentYear = docYearYY() // Get last 2 digits of year
     // Highest number used by any sender, or already reserved (final number is fixed when the memo is sent)
     const maxNumber = await getMaxDocNumberInSeries(currentYear)
     res.json({ docNumber: `${currentYear}-${String(maxNumber + 1).padStart(4, '0')}` })
@@ -1428,7 +1428,7 @@ app.get("/next-form-number", verifyToken, async (req, res) => {
     const cfg = FORM_TYPE_CONFIG[formType]
     if (!cfg) return res.status(400).json({ error: 'Invalid form type' })
 
-    const yy = new Date().getFullYear().toString().slice(-2)
+    const yy = docYearYY()
     const prefixYear = `${cfg.prefix}${yy}`
     const maxNumber = await getMaxDocNumberInSeries(prefixYear, memo => memo.formType === formType)
 
@@ -1441,7 +1441,7 @@ app.get("/next-form-number", verifyToken, async (req, res) => {
 // ── Get Next R&D Project Number (P26-0001 format) ──────────────────────
 app.get("/next-rdproject-number", verifyToken, async (req, res) => {
   try {
-    const yy = new Date().getFullYear().toString().slice(-2)
+    const yy = docYearYY()
     const maxNumber = await getMaxDocNumberInSeries(`P${yy}`, memo => memo.isRDProject)
     res.json({ projectNumber: `P${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
@@ -1452,7 +1452,7 @@ app.get("/next-rdproject-number", verifyToken, async (req, res) => {
 // ── RAW MATERIAL REQUEST NUMBER ENDPOINT ──
 app.get("/next-rawmat-number", verifyToken, async (req, res) => {
   try {
-    const yy = new Date().getFullYear().toString().slice(-2)
+    const yy = docYearYY()
     const maxNumber = await getMaxDocNumberInSeries(`R${yy}`, memo => memo.isRawMaterialRequest)
     res.json({ number: `R${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
@@ -2208,6 +2208,12 @@ app.delete("/admin/memo-approvers/:approverId", verifyToken, async (req, res) =>
 
 // Helper function to resolve DocNumber conflicts
 // If the provided docNumber already exists in sent_memos, generate the next available one
+// Two-digit year used in document numbers, always in Thai time (UTC+7) regardless of the server's time zone,
+// so the new series (27-0001 ...) starts exactly at 00:00 on 1 January in Thailand.
+function docYearYY() {
+  return String(new Date(Date.now() + 7 * 3600 * 1000).getUTCFullYear()).slice(-2)
+}
+
 // ── Document number reservation ─────────────────────────────────────────────
 // Numbers are reserved atomically in doc_numbers/{series}/{n} (series = prefix + 2-digit year,
 // e.g. "26", "PC26"). A reservation is written with "if-match: null_etag", which Firebase only
@@ -2273,9 +2279,19 @@ async function resolveDocNumberConflict(docNumber, senderUserId) {
   const m = DOC_NUMBER_RE.exec(String(docNumber))
   if (!m) return docNumber            // unknown format: leave untouched
 
-  const series = m[1]
+  let series = m[1]
   const width = m[2].length
   let n = parseInt(m[2], 10) || 0
+
+  // A compose page opened last year and sent after New Year still carries last year's number (e.g. 26-0400):
+  // move it to the current year's series and take that series' next free number (27-0001 ...)
+  try {
+    const nowYY = docYearYY()
+    if (parseInt(series.slice(-2), 10) < parseInt(nowYY, 10)) {
+      series = series.slice(0, -2) + nowYY
+      n = (await getMaxDocNumberInSeries(series)) + 1
+    }
+  } catch (e) { /* keep the requested number */ }
   const claimId = `${senderUserId || 'system'}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
 
   try {
@@ -9125,7 +9141,7 @@ app.post("/api/rdproject/:projectId/approve", verifyToken, async (req, res) => {
 // ── SAMPLE PRODUCT REQUEST NUMBER ENDPOINT ──
 app.get("/next-sample-prod-number", verifyToken, async (req, res) => {
   try {
-    const yy = new Date().getFullYear().toString().slice(-2)
+    const yy = docYearYY()
     const maxNumber = await getMaxDocNumberInSeries(`S${yy}`, memo => memo.isSampleProductRequest || memo.type === 'Sample Product Request')
     res.json({ docNumber: `S${yy}-${String(maxNumber + 1).padStart(4, '0')}` })
   } catch (err) {
