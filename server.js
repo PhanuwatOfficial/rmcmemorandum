@@ -134,10 +134,17 @@ const FIREBASE_DB_URL = "https://line-6191d-default-rtdb.asia-southeast1.firebas
 const firebaseReadCache = new Map() // topLevelPath -> { data, expiresAt, pending }
 const firebaseCacheEpoch = new Map() // topLevelPath -> number, bumped on every write/delete
 
+// Memo data lives physically in memo_sent / memo_received, but the rest of the code (and its read caches)
+// still uses the logical names sent_memos / received_memos - invalidate both.
+const MEMO_CACHE_ALIAS = { memo_sent: 'sent_memos', memo_received: 'received_memos' }
+
 function invalidateFirebaseCache(path) {
   const topLevel = String(path).split('/')[0]
-  firebaseReadCache.delete(topLevel)
-  firebaseCacheEpoch.set(topLevel, (firebaseCacheEpoch.get(topLevel) || 0) + 1)
+  for (const key of [topLevel, MEMO_CACHE_ALIAS[topLevel]]) {
+    if (!key) continue
+    firebaseReadCache.delete(key)
+    firebaseCacheEpoch.set(key, (firebaseCacheEpoch.get(key) || 0) + 1)
+  }
 }
 
 async function firebase_get_cached(path, ttlMs = 15000) {
@@ -167,7 +174,7 @@ async function firebase_get_cached(path, ttlMs = 15000) {
   return pending
 }
 
-async function firebase_set(path, data) {
+async function firebase_raw_set(path, data) {
   try {
     // print=silent: don't have Firebase echo the written data back in the
     // response body - we already have it locally, so downloading it again
@@ -191,7 +198,7 @@ async function firebase_set(path, data) {
   }
 }
 
-async function firebase_get(path) {
+async function firebase_raw_get(path) {
   try {
     const url = `${FIREBASE_DB_URL}/${path}.json`
     const response = await fetch(url)
@@ -201,7 +208,7 @@ async function firebase_get(path) {
   }
 }
 
-async function firebase_delete(path) {
+async function firebase_raw_delete(path) {
   try {
     const url = `${FIREBASE_DB_URL}/${path}.json?print=silent`
     await fetch(url, { method: "DELETE" })
@@ -209,6 +216,293 @@ async function firebase_delete(path) {
   } catch (err) {
     throw err
   }
+}
+
+// ──────────────────────────────────────────────
+// MEMO NORMALIZATION LAYER
+//
+// A memo that goes to many recipients used to be stored in full once per person
+// (sent_memos/{sender}/{id} + received_memos/{recipient}/{id} for every recipient).
+// Now:
+//   memo_bodies/{id}            the shared content, stored ONCE
+//   memo_sent/{sender}/{id}     per-person record: only what differs from the body
+//   memo_received/{user}/{id}   ( { __body: true, status: 'approved', ..., __del: ['field'] } )
+//   memo_refs/{id}/{s_|r_}{uid} who still points at a body (so it can be garbage-collected)
+//   memo_meta/legacyRemoved     true once the old sent_memos / received_memos nodes have been deleted
+//
+// The rest of the server keeps using the LOGICAL paths sent_memos/... and received_memos/...; firebase_get /
+// firebase_set / firebase_delete below map them to the physical nodes above and split/re-assemble memos, so
+// the ~230 call sites are unchanged.
+//
+// Until the old nodes are deleted (browser command memoMigration.deleteOld()), reads fall back to them for
+// records that have not been copied yet, new data always goes to the new nodes, and deletes hit both.
+// ──────────────────────────────────────────────
+const MEMO_ROOTS = ['sent_memos', 'received_memos']
+const MEMO_PHYSICAL = { sent_memos: 'memo_sent', received_memos: 'memo_received' }
+const MEMO_BODY_CACHE_MAX = 20000
+const memoBodyCache = new Map()      // memoId -> body (bodies are immutable once written)
+const knownMemoRefs = new Set()      // "memoId/refKey" already written to memo_refs
+const memoLocks = new Map()          // memoId -> promise chain (serialises writes per memo)
+let legacyMemoState = { enabled: true, checkedAt: 0 }
+
+// Are the old sent_memos / received_memos nodes still around (so reads must fall back to them)?
+async function legacyMemoEnabled() {
+  const now = Date.now()
+  if (now - legacyMemoState.checkedAt < 30000) return legacyMemoState.enabled
+  try {
+    const removed = await firebase_raw_get('memo_meta/legacyRemoved')
+    legacyMemoState = { enabled: removed !== true, checkedAt: now }
+  } catch (e) {
+    legacyMemoState.checkedAt = now - 25000   // retry soon, keep last known value
+  }
+  return legacyMemoState.enabled
+}
+
+function parseMemoPath(path) {
+  const parts = String(path).split('/').filter(Boolean)
+  if (!MEMO_ROOTS.includes(parts[0])) return null
+  return { root: parts[0], uid: parts[1] || null, memoId: parts[2] || null, rest: parts.slice(3) }
+}
+
+// What Firebase would give back for a value: null/undefined and empty arrays/objects are not stored
+function fbNormalize(v) {
+  if (v === null || v === undefined) return undefined
+  if (Array.isArray(v)) {
+    if (v.length === 0) return undefined
+    const arr = v.map(x => { const n = fbNormalize(x); return n === undefined ? null : n })
+    return arr.every(x => x === null) ? undefined : arr
+  }
+  if (typeof v === 'object') {
+    const out = {}
+    for (const k of Object.keys(v)) {
+      const n = fbNormalize(v[k])
+      if (n !== undefined) out[k] = n
+    }
+    return Object.keys(out).length ? out : undefined
+  }
+  return v
+}
+
+function stableStringify(v) {
+  if (v === undefined) return 'undefined'
+  if (v === null || typeof v !== 'object') return JSON.stringify(v)
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']'
+  return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}'
+}
+
+function cloneValue(v) {
+  return v === undefined ? v : JSON.parse(JSON.stringify(v))
+}
+
+function cacheMemoBody(id, body) {
+  if (memoBodyCache.size >= MEMO_BODY_CACHE_MAX) {
+    memoBodyCache.delete(memoBodyCache.keys().next().value)
+  }
+  memoBodyCache.set(id, body)
+}
+
+async function getMemoBody(id) {
+  if (memoBodyCache.has(id)) return memoBodyCache.get(id)
+  const body = await firebase_raw_get(`memo_bodies/${id}`)
+  if (body) cacheMemoBody(id, body)
+  return body || null
+}
+
+// Make sure the bodies for these ids are in memory (one bulk read when many are missing)
+async function loadMemoBodies(ids) {
+  const missing = Array.from(new Set(ids)).filter(id => !memoBodyCache.has(id))
+  if (missing.length === 0) return
+  if (missing.length > 25) {
+    const all = await firebase_raw_get('memo_bodies')
+    if (all && typeof all === 'object') {
+      for (const id of missing) if (all[id]) cacheMemoBody(id, all[id])
+    }
+  } else {
+    await Promise.all(missing.map(getMemoBody))
+  }
+}
+
+function isNormalizedMemoRecord(rec) {
+  return !!(rec && typeof rec === 'object' && rec.__body)
+}
+
+function hydrateMemoRecord(rec, memoId) {
+  if (!isNormalizedMemoRecord(rec)) return rec
+  const { __body, __del, ...overrides } = rec
+  const body = memoBodyCache.get(memoId)
+  if (!body) console.warn(`⚠️ memo body missing for ${memoId}`)
+  const out = { ...cloneValue(body || {}), ...overrides }
+  const dels = Array.isArray(__del) ? __del : (__del && typeof __del === 'object' ? Object.values(__del) : [])
+  for (const k of dels) delete out[k]
+  return out
+}
+
+async function hydrateMemoMap(map) {   // { memoId: record }
+  if (!map || typeof map !== 'object') return map
+  await loadMemoBodies(Object.keys(map).filter(id => isNormalizedMemoRecord(map[id])))
+  const out = {}
+  for (const id of Object.keys(map)) out[id] = hydrateMemoRecord(map[id], id)
+  return out
+}
+
+function withMemoLock(memoId, fn) {
+  const prev = memoLocks.get(memoId) || Promise.resolve()
+  const next = prev.catch(() => {}).then(fn)
+  memoLocks.set(memoId, next)
+  next.finally(() => { if (memoLocks.get(memoId) === next) memoLocks.delete(memoId) }).catch(() => {})
+  return next
+}
+
+function memoRefKey(root, uid) {
+  return `${root === 'sent_memos' ? 's' : 'r'}_${uid}`
+}
+
+async function memoWrite(root, uid, memoId, data) {
+  await withMemoLock(memoId, async () => {
+    const { __body, __del, ...plain } = data || {}
+    const clean = fbNormalize(plain) || {}
+    let body = await getMemoBody(memoId)
+    const record = { __body: true }
+    if (!body) {
+      body = clean
+      await firebase_raw_set(`memo_bodies/${memoId}`, body)
+      cacheMemoBody(memoId, body)
+    } else {
+      for (const k of Object.keys(clean)) {
+        if (stableStringify(clean[k]) !== stableStringify(body[k])) record[k] = clean[k]
+      }
+      const dels = Object.keys(body).filter(k => !(k in clean))
+      if (dels.length) record.__del = dels
+    }
+    await firebase_raw_set(`${MEMO_PHYSICAL[root]}/${uid}/${memoId}`, record)
+    const refId = `${memoId}/${memoRefKey(root, uid)}`
+    if (!knownMemoRefs.has(refId)) {
+      await firebase_raw_set(`memo_refs/${refId}`, true)
+      knownMemoRefs.add(refId)
+    }
+  })
+}
+
+async function memoDelete(root, uid, memoId) {
+  await withMemoLock(memoId, async () => {
+    await firebase_raw_delete(`${MEMO_PHYSICAL[root]}/${uid}/${memoId}`)
+    if (await legacyMemoEnabled()) await firebase_raw_delete(`${root}/${uid}/${memoId}`)
+    const refKey = memoRefKey(root, uid)
+    await firebase_raw_delete(`memo_refs/${memoId}/${refKey}`)
+    knownMemoRefs.delete(`${memoId}/${refKey}`)
+    const refs = await firebase_raw_get(`memo_refs/${memoId}`)
+    if (!refs || Object.keys(refs).length === 0) {
+      await firebase_raw_delete(`memo_bodies/${memoId}`)
+      memoBodyCache.delete(memoId)
+    }
+  })
+}
+
+// Raw (not yet hydrated) record(s) for a logical path: new node first, old node as fallback
+async function readMemoRaw(mp) {
+  const phys = MEMO_PHYSICAL[mp.root]
+  const legacy = await legacyMemoEnabled()
+  if (mp.memoId) {
+    let rec = await firebase_raw_get(`${phys}/${mp.uid}/${mp.memoId}`)
+    if ((rec === null || rec === undefined) && legacy) rec = await firebase_raw_get(`${mp.root}/${mp.uid}/${mp.memoId}`)
+    return rec
+  }
+  if (mp.uid) {
+    const [fresh, old] = await Promise.all([
+      firebase_raw_get(`${phys}/${mp.uid}`),
+      legacy ? firebase_raw_get(`${mp.root}/${mp.uid}`) : null
+    ])
+    const merged = { ...(old || {}), ...(fresh || {}) }
+    return Object.keys(merged).length ? merged : null
+  }
+  const [fresh, old] = await Promise.all([
+    firebase_raw_get(phys),
+    legacy ? firebase_raw_get(mp.root) : null
+  ])
+  const out = {}
+  for (const uid of new Set([...Object.keys(old || {}), ...Object.keys(fresh || {})])) {
+    const m = { ...((old && old[uid]) || {}), ...((fresh && fresh[uid]) || {}) }
+    if (Object.keys(m).length) out[uid] = m
+  }
+  return Object.keys(out).length ? out : null
+}
+
+async function firebase_get(path) {
+  const mp = parseMemoPath(path)
+  if (!mp) return firebase_raw_get(path)
+
+  if (mp.memoId && mp.rest.length > 0) {   // nested field inside one memo
+    let node = await firebase_get(`${mp.root}/${mp.uid}/${mp.memoId}`)
+    for (const k of mp.rest) {
+      if (node === null || node === undefined || typeof node !== 'object') return null
+      node = node[k]
+    }
+    return node === undefined ? null : node
+  }
+
+  const raw = await readMemoRaw(mp)
+  if (raw === null || raw === undefined) return raw
+
+  if (mp.memoId) {                         // one memo
+    if (!isNormalizedMemoRecord(raw)) return raw
+    await loadMemoBodies([mp.memoId])
+    return hydrateMemoRecord(raw, mp.memoId)
+  }
+  if (mp.uid) return hydrateMemoMap(raw)   // one user's whole list
+
+  const out = {}                           // whole sent_memos / received_memos tree
+  const needed = []
+  for (const uid of Object.keys(raw)) {
+    const m = raw[uid]
+    if (m && typeof m === 'object') for (const id of Object.keys(m)) if (isNormalizedMemoRecord(m[id])) needed.push(id)
+  }
+  await loadMemoBodies(needed)
+  for (const uid of Object.keys(raw)) {
+    const m = raw[uid]
+    if (!m || typeof m !== 'object') { out[uid] = m; continue }
+    out[uid] = {}
+    for (const id of Object.keys(m)) out[uid][id] = hydrateMemoRecord(m[id], id)
+  }
+  return out
+}
+
+async function firebase_set(path, data) {
+  const mp = parseMemoPath(path)
+  if (!mp) return firebase_raw_set(path, data)
+
+  if (mp.memoId && mp.rest.length === 0) {
+    if (data === null || data === undefined) { await memoDelete(mp.root, mp.uid, mp.memoId); return data }
+    if (typeof data !== 'object') return firebase_raw_set(`${MEMO_PHYSICAL[mp.root]}/${mp.uid}/${mp.memoId}`, data)
+    await memoWrite(mp.root, mp.uid, mp.memoId, data)
+    return data
+  }
+  if (mp.memoId) {                         // set one nested field: read-modify-write the whole memo
+    const rec = (await firebase_get(`${mp.root}/${mp.uid}/${mp.memoId}`)) || {}
+    let node = rec
+    for (const k of mp.rest.slice(0, -1)) {
+      if (node[k] === null || typeof node[k] !== 'object') node[k] = {}
+      node = node[k]
+    }
+    const last = mp.rest[mp.rest.length - 1]
+    if (data === null || data === undefined) delete node[last]; else node[last] = data
+    await memoWrite(mp.root, mp.uid, mp.memoId, rec)
+    return data
+  }
+  throw new Error(`firebase_set: writing a whole ${mp.root} list/tree is not supported (${path})`)
+}
+
+async function firebase_delete(path) {
+  const mp = parseMemoPath(path)
+  if (!mp) return firebase_raw_delete(path)
+
+  if (mp.memoId && mp.rest.length === 0) return memoDelete(mp.root, mp.uid, mp.memoId)
+  if (mp.memoId) return firebase_set(path, null)
+  if (mp.uid) {                            // delete a user's whole list
+    const raw = await readMemoRaw(mp)
+    for (const id of Object.keys(raw || {})) await memoDelete(mp.root, mp.uid, id)
+    return
+  }
+  throw new Error(`firebase_delete: deleting a whole ${mp.root} tree is not supported`)
 }
 
 // ──────────────────────────────────────────────
@@ -3983,6 +4277,20 @@ app.get("/admin/user-tabs", verifyToken, async (req, res) => {
     }
 
     res.json({ users: tabAccessList })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Used by the browser migration script (migrate-memos.js) to confirm this server understands the
+// normalized memo format and points at the same Firebase database as the page.
+app.get("/api/memo-normalization/status", verifyToken, async (req, res) => {
+  try {
+    const currentUser = await firebase_get(`users/${req.userId}`)
+    if (!currentUser || currentUser.role !== 'admin') {
+      return res.status(403).json({ error: "Admin access required" })
+    }
+    res.json({ supported: true, version: 2, databaseURL: FIREBASE_DB_URL, roots: MEMO_PHYSICAL })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }

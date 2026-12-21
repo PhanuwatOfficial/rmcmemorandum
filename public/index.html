@@ -6407,7 +6407,7 @@
                 <!-- Approval Status Section (shown when memo is approved or rejected) -->
                 <div id="memoApprovalStatusSection"
                     style="margin-top: 20px; padding: 16px; background: var(--surface); border-radius: var(--radius); display: none;">
-                    <div
+                    <div id="memoApprovalStatusRow"
                         style="display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; margin-bottom: 12px;">
                         <div style="flex: 0 0 auto;">
                             <div class="memo-detail-label" style="font-size: 12px; margin-bottom: 6px;"
@@ -14335,7 +14335,8 @@
             const current = memoTypeFilters[viewKey]
             const labelOf = f => t[f.tKey] || f.label
             const currentDef = MEMO_TYPE_FILTERS.find(f => f.key === current)
-            const wasOpen = !!el.querySelector('.memo-type-menu')
+            const existingMenu = el.querySelector('.memo-type-menu')
+            const wasOpen = !!existingMenu && existingMenu.style.display === 'block'
 
             const options = MEMO_TYPE_FILTERS
                 .filter(f => f.key === '' || counts[f.key])
@@ -14779,8 +14780,11 @@
                 if (!merged.documentNo && (existing.documentNo || memo.documentNo)) {
                     merged.documentNo = existing.documentNo || memo.documentNo
                 }
-                if (!merged.ccAcknowledgments && (existing.ccAcknowledgments || memo.ccAcknowledgments)) {
-                    merged.ccAcknowledgments = existing.ccAcknowledgments || memo.ccAcknowledgments
+                if (existing.ccAcknowledgments || memo.ccAcknowledgments) {
+                    merged.ccAcknowledgments = { ...(memo.ccAcknowledgments || {}), ...(existing.ccAcknowledgments || {}) }
+                }
+                if (existing.acknowledgmentFeedback || memo.acknowledgmentFeedback) {
+                    merged.acknowledgmentFeedback = { ...(memo.acknowledgmentFeedback || {}), ...(existing.acknowledgmentFeedback || {}) }
                 }
 
                 grouped[groupKey] = merged
@@ -14934,10 +14938,14 @@
                 
                 // Show acknowledged info for ALL memo statuses (if there are recipients)
                 let acknowledgedInfo = ''
-                if (recipientCount > 0) {
+                {
                     const feedbackCount = memo.acknowledgmentFeedback ? Object.keys(memo.acknowledgmentFeedback).length : 0
                     const feedbackIcon = feedbackCount > 0 ? `<span class="material-symbols-outlined" style="font-size: 18px; vertical-align: middle; margin-left: 10px;">comment</span>` : ''
-                    acknowledgedInfo = `<span style="font-size: 11px; color: var(--green);">✓ ${acknowledgmentCount}/${recipientCount} อ่านแล้ว${feedbackIcon}</span>`
+                    if (recipientCount > 0) {
+                        acknowledgedInfo = `<span style="font-size: 11px; color: var(--green);">✓ ${acknowledgmentCount}/${recipientCount} อ่านแล้ว${feedbackIcon}</span>`
+                    } else if (feedbackIcon) {
+                        acknowledgedInfo = `<span style="font-size: 11px; color: var(--green);">${feedbackIcon}</span>`
+                    }
                 }
 
                 // Build acknowledge button HTML only if current user should see it
@@ -16768,6 +16776,8 @@
             // Reset feedback section to prevent showing old feedback from previous memo
             document.getElementById('memoFeedbackSection').style.display = 'none'
             document.getElementById('memoFeedbackContent').innerHTML = ''
+            const statusRowEl = document.getElementById('memoApprovalStatusRow')
+            if (statusRowEl) statusRowEl.style.display = 'flex'
 
             // Show approval status based on memo status
             if (memo.status === 'pending_approval' || memo.status === 'pending_engineering') {
@@ -17111,6 +17121,36 @@
                     document.getElementById('memoApprovalDateTime').textContent = (translations[currentLanguage]['unknown'] || 'Unknown')
                 }
                 document.getElementById('memoRejectionReasonSection').style.display = 'none'
+            }
+
+            // Fallback: show recipient feedback for memos whose status branch above does not render it
+            // (e.g. CC copies have no status field, rawmat/R&D with other statuses)
+            if (memo.acknowledgmentFeedback && typeof memo.acknowledgmentFeedback === 'object' &&
+                document.getElementById('memoFeedbackSection').style.display !== 'block') {
+                const me = currentUser?.userId
+                const canSeeAll = !!currentUser && (
+                    currentUser.role === 'admin' ||
+                    [memo.senderUserId, memo.senderId, memo.ccSenderId, memo.senderObject?.userId,
+                     memo.firstApprovedBy, memo.secondApprovedBy].includes(me))
+                const visibleFeedback = Object.entries(memo.acknowledgmentFeedback)
+                    .filter(([uid, fd]) => fd && fd.feedback && (canSeeAll || uid === me))
+                if (visibleFeedback.length > 0) {
+                    document.getElementById('memoFeedbackContent').innerHTML = visibleFeedback.map(([uid, fd]) => {
+                        const d = new Date(fd.feedbackAt)
+                        const dateStr = isNaN(d.getTime()) ? '' : d.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                        return `<div style="margin-bottom: 12px; padding: 8px; background: rgba(201, 168, 76, 0.1); border-radius: 4px;">
+                                    <div style="font-size: 13px; font-weight: 600; color: var(--yellow);">${escHtml(fd.feedbackByName || 'Unknown')} - ${dateStr}</div>
+                                    <div style="margin-top: 4px; color: var(--ink); white-space: pre-wrap; word-wrap: break-word;">${escHtml(fd.feedback || '')}</div>
+                                </div>`
+                    }).join('')
+                    const statusSec = document.getElementById('memoApprovalStatusSection')
+                    if (statusSec.style.display !== 'block') {
+                        // Only feedback to show: hide the empty status row
+                        statusSec.style.display = 'block'
+                        if (statusRowEl) statusRowEl.style.display = 'none'
+                    }
+                    document.getElementById('memoFeedbackSection').style.display = 'block'
+                }
             }
 
             // Show CC button if memo is:
