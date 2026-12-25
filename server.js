@@ -22,6 +22,12 @@ app.use((req, res, next) => {
 })
 app.use(express.static("public"))
 
+// Browsers (and some tab/bookmark UIs) ask for /favicon.ico directly: serve the same icon.png from public/
+app.get("/favicon.ico", (req, res) => {
+  res.type("image/png")
+  res.sendFile("icon.png", { root: "public" }, (err) => { if (err && !res.headersSent) res.status(404).end() })
+})
+
 // Logger System
 let logs = [] // เก็บ logs ชั่วคราว
 const MAX_LOGS = 1000 // เก็บ max 1000 logs
@@ -192,6 +198,7 @@ async function firebase_raw_set(path, data) {
     }
 
     invalidateFirebaseCache(path)
+    signalForPath(path)
     return data
   } catch (err) {
     throw err
@@ -213,9 +220,53 @@ async function firebase_raw_delete(path) {
     const url = `${FIREBASE_DB_URL}/${path}.json?print=silent`
     await fetch(url, { method: "DELETE" })
     invalidateFirebaseCache(path)
+    signalForPath(path)
   } catch (err) {
     throw err
   }
+}
+
+// ──────────────────────────────────────────────
+// REALTIME SIGNALS
+// The browser listens to a tiny node signals/{userId} = { sent, received, notif } (timestamps only,
+// ~80 bytes per event) and reloads just the affected list when a field changes. This replaces fast polling
+// and costs almost no Firebase download bandwidth. Writes are coalesced to at most one PATCH per user per
+// ~second. Failures are ignored (the browser keeps a slow fallback poll).
+// ──────────────────────────────────────────────
+const SIGNAL_FLUSH_MS = 800
+const pendingSignals = new Map() // uid -> { fields:Set, timer }
+
+function queueSignal(uid, field) {
+  if (!uid || !field || /[.#$\[\]\/]/.test(uid)) return
+  let p = pendingSignals.get(uid)
+  if (!p) {
+    p = { fields: new Set(), timer: null }
+    pendingSignals.set(uid, p)
+    p.timer = setTimeout(() => {
+      pendingSignals.delete(uid)
+      const now = Date.now()
+      const body = {}
+      for (const f of p.fields) body[f] = now
+      fetch(`${FIREBASE_DB_URL}/signals/${uid}.json?print=silent`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }).catch(() => { })
+    }, SIGNAL_FLUSH_MS)
+  }
+  p.fields.add(field)
+}
+
+function signalForPath(path) {
+  try {
+    const parts = String(path).split('/')
+    const root = parts[0]
+    const uid = parts[1]
+    if (!uid) return
+    if (root === 'memo_sent' || root === 'sent_memos') queueSignal(uid, 'sent')
+    else if (root === 'memo_received' || root === 'received_memos') queueSignal(uid, 'received')
+    else if (root === 'notifications') queueSignal(uid, 'notif')
+  } catch (e) { /* never break a write because of a signal */ }
 }
 
 // ──────────────────────────────────────────────
@@ -2524,7 +2575,6 @@ app.post("/send", async (req, res) => {
         timestamp: new Date().toISOString(),
         memoId: memoId,
         memoType: 'sent',
-        memo: memoData,
         senderId: senderUserId,
         recipientId: actualRecipientUserId
       }
@@ -2545,7 +2595,6 @@ app.post("/send", async (req, res) => {
           read: false,
           timestamp: new Date().toISOString(),
           memoId: memoId,
-          memo: memoData,
           senderId: senderUserId,
           recipientId: actualRecipientUserId
         }
@@ -3613,8 +3662,7 @@ app.post("/memo/approve/:memoId", verifyToken, async (req, res) => {
       type: 'approved',
       read: false,
       timestamp: new Date().toISOString(),
-      memoId: memoId,
-      memo: memoData
+      memoId: memoId
     }
 
     try {
@@ -3766,8 +3814,7 @@ app.post("/memo/reject/:memoId", verifyToken, async (req, res) => {
       type: 'rejected',
       read: false,
       timestamp: new Date().toISOString(),
-      memoId: memoId,
-      memo: memoData
+      memoId: memoId
     }
 
     try {
@@ -4726,6 +4773,28 @@ app.put("/memo/:memoId", verifyToken, async (req, res) => {
     const { docNumber, title, type, content, items } = req.body
     const bodyFormData = req.body.formData && typeof req.body.formData === 'object' ? req.body.formData : null
 
+    // Attachments (optional): only touched when the client sends the arrays, so edits that don't change
+    // attachments leave the existing images/files exactly as they were.
+    const cleanUrl = (u) => (typeof u === 'string' && /^https:\/\/\S+$/.test(u.trim()) && u.length <= 2000) ? u.trim() : null
+    const attachPatch = {}
+    if (Array.isArray(req.body.imageUrls)) {
+      const imgs = req.body.imageUrls.map(cleanUrl).filter(Boolean).slice(0, 50)
+      attachPatch.imageUrls = imgs.length ? imgs : null
+      attachPatch.imageUrl = imgs.length ? imgs[0] : null   // legacy single-image field
+    }
+    if (Array.isArray(req.body.fileUrls)) {
+      const files = []
+      for (const f of req.body.fileUrls.slice(0, 50)) {
+        if (typeof f === 'string') { const u = cleanUrl(f); if (u) files.push(u) }
+        else if (f && typeof f === 'object') {
+          const u = cleanUrl(f.url)
+          if (u) files.push({ url: u, name: String(f.name || '').slice(0, 255), size: Number(f.size) > 0 ? Number(f.size) : 0 })
+        }
+      }
+      attachPatch.fileUrls = files.length ? files : null
+    }
+    const hasAttachPatch = Object.keys(attachPatch).length > 0
+
     // Get current user
     const user = await firebase_get(`users/${userId}`)
     if (!user) {
@@ -4815,6 +4884,7 @@ app.put("/memo/:memoId", verifyToken, async (req, res) => {
       content: content,
       ...(items !== undefined ? { items } : {}),
       ...(bodyFormData && existingMemo.formType ? { formData: bodyFormData } : {}),
+      ...attachPatch,
       updatedAt: new Date().toISOString(),
       updatedBy: userId
     }
@@ -4823,6 +4893,24 @@ app.put("/memo/:memoId", verifyToken, async (req, res) => {
     await firebase_set(memoPath, updatedMemo)
 
     // Update all received_memos with the OLD docNumber to use the NEW docNumber
+    // (and copy the new attachments to every copy of this memo, including CC copies and other senders' copies)
+    if (hasAttachPatch) {
+      const matchKey = oldDocNumber || existingMemo.documentNo
+      const isCopy = (m, id) => id !== memoId && m && typeof m === 'object' &&
+        (matchKey ? (m.docNumber === matchKey || m.documentNo === matchKey) : false)
+      const allUsers2 = await firebase_get_cached('users', 60000)
+      for (const uid of Object.keys(allUsers2 || {})) {
+        const [sentList, recvList] = await Promise.all([firebase_get(`sent_memos/${uid}`), firebase_get(`received_memos/${uid}`)])
+        for (const [id, m] of Object.entries(sentList || {})) {
+          if (isCopy(m, id)) await firebase_set(`sent_memos/${uid}/${id}`, { ...m, ...attachPatch })
+        }
+        for (const [id, m] of Object.entries(recvList || {})) {
+          // memoPath itself (when the edited memo is a received copy) was saved above
+          if (`received_memos/${uid}/${id}` === memoPath) continue
+          if (id === memoId || isCopy(m, id)) await firebase_set(`received_memos/${uid}/${id}`, { ...m, ...attachPatch })
+        }
+      }
+    }
     if (oldDocNumber) {
       const allUsers = await firebase_get_cached('users', 60000)
       if (allUsers && typeof allUsers === 'object') {
@@ -4840,6 +4928,7 @@ app.put("/memo/:memoId", verifyToken, async (req, res) => {
                   content: content,
                   ...(items !== undefined ? { items } : {}),
                   ...(bodyFormData && receivedMemo.formType ? { formData: bodyFormData } : {}),
+                  ...attachPatch,
                   updatedAt: new Date().toISOString(),
                   updatedBy: userId
                 }
@@ -5324,6 +5413,11 @@ app.get("/notifications", verifyToken, async (req, res) => {
 
     // Convert to array and sort by timestamp descending (newest first)
     const notificationsArray = Object.values(notificationsData)
+    // Older notifications embed a full copy of the memo (big, and stale). Never send it: the browser opens
+    // the memo by memoId instead.
+    for (const n of notificationsArray) {
+      if (n && typeof n === 'object') { delete n.memo; delete n.memoObject }
+    }
     notificationsArray.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
 
     res.json({ notifications: notificationsArray, count: notificationsArray.length })
@@ -5592,7 +5686,6 @@ app.post("/send-system-memo", verifyToken, async (req, res) => {
         read: false,
         timestamp: new Date().toISOString(),
         memoId: memoId,
-        memo: memoData,
         senderId: senderUserId,
         recipientId: primaryRecipientId
       }
@@ -5613,7 +5706,6 @@ app.post("/send-system-memo", verifyToken, async (req, res) => {
           read: false,
           timestamp: new Date().toISOString(),
           memoId: memoId,
-          memo: memoData,
           senderId: senderUserId,
           recipientId: primaryRecipientId
         }
@@ -6995,8 +7087,7 @@ app.post("/api/rawmat", verifyToken, async (req, res) => {
       documentNo: documentNo,
       status: 'pending',
       approvalStage: 'first_approval',
-      navigateTo: 'pending-approvals',
-      memoObject: firstApproverMemoData
+      navigateTo: 'pending-approvals'
     }
 
     await firebase_set(`notifications/${firstApproverId}/${firstApproverNotificationId}`, firstApproverNotification)
@@ -7133,8 +7224,7 @@ app.post("/api/rawmat", verifyToken, async (req, res) => {
         isRead: false,
         documentNo: documentNo,
         status: 'pending_approval',
-        navigateTo: 'dashboard',
-        memoObject: sentMemoData
+        navigateTo: 'dashboard'
       }
 
       await firebase_set(`notifications/${initiatorUserId}/${initiatorNotificationId}`, initiatorNotification)
@@ -7403,8 +7493,7 @@ app.post("/api/rawmat/:memoId/approve", verifyToken, async (req, res) => {
         documentNo: memo.documentNo,
         status: 'pending',
         approvalStage: 'second_approval',
-        navigateTo: 'pending-approvals',
-        memoObject: secondApproverMemoData
+        navigateTo: 'pending-approvals'
       }
 
       await firebase_set(`notifications/${memo.secondApproverId}/${secondApproverNotificationId}`, secondApproverNotification)
@@ -7712,8 +7801,7 @@ app.post("/api/rawmat/:memoId/approve", verifyToken, async (req, res) => {
           isRead: false,
           documentNo: memo.documentNo,
           status: 'approved',
-          navigateTo: 'dashboard',
-          memoObject: memo
+          navigateTo: 'dashboard'
         }
 
         if (senderUserId) {
