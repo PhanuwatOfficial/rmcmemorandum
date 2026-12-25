@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+﻿﻿<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -6145,6 +6145,7 @@
                                     </div>
                                 </div>
 
+                                <div id="editFormAttachments" style="margin-top: 16px;"></div>
                                 <div class="status-msg" id="statusEditForm" style="margin-top: 12px;">
                                     <span class="material-symbols-outlined"></span>
                                     <span class="msg-text"></span>
@@ -6163,7 +6164,7 @@
             <div id="view-edit-memo" class="view"
                 style="display:none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 500; overflow-y: auto; padding: 20px;">
                 <div
-                    style="background: white; border-radius: var(--radius); min-width: 30vw; margin: 20px auto; box-shadow: var(--shadow-lg);">
+                    style="background: white; border-radius: var(--radius); width: min(860px, 96vw); margin: 20px auto; box-shadow: var(--shadow-lg);">
                     <div class="page-header"
                         style="display: flex; justify-content: space-between; align-items: center; padding: 20px; border-bottom: 1px solid var(--border); margin-bottom: 0;">
                         <div>
@@ -6200,6 +6201,7 @@
                                     <label data-translate="messageBody">Message Content</label>
                                     <textarea id="editMemoContent" placeholder="Memo content..." rows="6" data-translate="typeContent"></textarea>
                                 </div>
+                                <div id="editMemoAttachments" style="margin-top: 16px;"></div>
                                 <div class="status-msg" id="statusEditMemo" style="margin-top: 12px;">
                                     <span class="material-symbols-outlined"></span>
                                     <span class="msg-text"></span>
@@ -6689,7 +6691,98 @@
         let tabAccessPollTimer = null
         let tabAccessInitial = true
 
+        // ──────────────────────────────────────────────
+        // Realtime signals (low bandwidth)
+        // The server writes timestamps to signals/{userId} = { sent, received, notif } whenever that user's memo
+        // lists or notifications change. We listen to this tiny node (~80 bytes per event) and reload only the
+        // list that is currently on screen. While the listener is healthy the old polls are slowed to a backup.
+        // ──────────────────────────────────────────────
+        const SIGNAL_BACKUP_POLL_MS = 180000
+        let signalRef = null, signalCb = null, signalLast = null, signalDirty = {}, signalTimer = null
+        const signalPollDefaults = {}
+
+        function setBackupPollSpeed(slow) {
+            ['notifications', 'pendingApprovals'].forEach(name => {
+                const p = pollRegistry[name]
+                if (!p) return
+                if (!(name in signalPollDefaults)) signalPollDefaults[name] = p.intervalMs
+                p.intervalMs = slow ? SIGNAL_BACKUP_POLL_MS : signalPollDefaults[name]
+                if (p.active && p.timer) {
+                    clearInterval(p.timer)
+                    p.timer = setInterval(p.fn, p.intervalMs)
+                }
+            })
+        }
+
+        function visibleViewName() {
+            return views.find(v => {
+                const el = document.getElementById('view-' + v)
+                return el && el.style.display !== 'none'
+            }) || ''
+        }
+
+        function flushSignalRefresh() {
+            if (document.hidden) return   // refresh once when the tab becomes visible again
+            const d = signalDirty
+            signalDirty = {}
+            if (!d.sent && !d.received && !d.notif) return
+            if (!authToken || !currentUser) return
+            const view = visibleViewName()
+
+            // views that are not on screen reload the next time they are opened
+            if (d.sent || d.notif) { viewLoadStatus['dashboard'] = false; viewLoadStatus['sent-memos'] = false }
+            if (d.received || d.notif) viewLoadStatus['received-memos'] = false
+            if (d.notif || d.received || d.sent) viewLoadStatus['pending-approvals'] = false
+
+            if (d.notif) {
+                loadNotificationsFromFirebase()
+                refreshPendingApprovalsBadge()
+            }
+            if ((d.sent || d.notif) && (view === 'dashboard' || view === 'sent-memos')) loadSentMemos(currentSentStatusFilter, true)
+            if ((d.received || d.notif) && view === 'received-memos') loadReceivedMemos(currentReceivedStatusFilter, true)
+            if (view === 'pending-approvals') loadPendingApprovals(true)
+            else if ((d.sent || d.received) && !d.notif) refreshPendingApprovalsBadge()
+        }
+
+        function stopSignalSync() {
+            if (signalRef && signalCb) signalRef.off('value', signalCb)
+            signalRef = null; signalCb = null; signalLast = null; signalDirty = {}
+            if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
+            setBackupPollSpeed(false)
+        }
+
+        function startSignalSync(userId) {
+            stopSignalSync()
+            if (!userId || typeof database === 'undefined') return
+            try {
+                signalRef = database.ref('signals/' + userId)
+                signalCb = snap => {
+                    const v = snap.val() || {}
+                    if (signalLast === null) {            // first snapshot = baseline, nothing to refresh yet
+                        signalLast = v
+                        setBackupPollSpeed(true)
+                        return
+                    }
+                    ;['sent', 'received', 'notif'].forEach(k => { if (v[k] !== signalLast[k]) signalDirty[k] = true })
+                    signalLast = v
+                    clearTimeout(signalTimer)
+                    signalTimer = setTimeout(flushSignalRefresh, 700)
+                }
+                signalRef.on('value', signalCb, err => {
+                    console.warn('signals listener unavailable, using normal polling:', err && err.message)
+                    setBackupPollSpeed(false)
+                })
+            } catch (e) {
+                setBackupPollSpeed(false)
+            }
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && (signalDirty.sent || signalDirty.received || signalDirty.notif)) flushSignalRefresh()
+        })
+
         function stopTabAccessSync() {
+            stopSignalSync()
             if (tabAccessRef && tabAccessCb) tabAccessRef.off('value', tabAccessCb)
             tabAccessRef = null
             tabAccessCb = null
@@ -6699,6 +6792,7 @@
         function startTabAccessSync(userId) {
             stopTabAccessSync()
             if (!userId) return
+            startSignalSync(userId)
             tabAccessInitial = true
             // Fallback when Firebase client can't read tabAccess (rules/offline): poll the server
             const startPolling = () => {
@@ -7185,17 +7279,15 @@
                 let clickHandler = 'markNotificationAsRead()'
                 if (notif.navigateTo === 'dashboard') {
                     // For notifications that should navigate to dashboard and show memo detail
-                    if (notif.memoObject) {
-                        const memoJson = escHtml(JSON.stringify(notif.memoObject)).replace(/"/g, '&quot;')
-                        clickHandler = `showView('dashboard'); openMemoDetail(${memoJson})`
+                    if (notif.memoId) {
+                        clickHandler = `openNotifMemo('dashboard', '${notif.memoId}')`
                     } else {
                         clickHandler = `showView('dashboard')`
                     }
                 } else if (notif.navigateTo === 'pending-approvals') {
                     // For notifications that should navigate to pending-approvals and show memo detail
-                    if (notif.memoObject) {
-                        const memoJson = escHtml(JSON.stringify(notif.memoObject)).replace(/"/g, '&quot;')
-                        clickHandler = `showView('pending-approvals'); loadPendingApprovals(); openMemoDetail(${memoJson})`
+                    if (notif.memoId) {
+                        clickHandler = `openNotifMemo('pending', '${notif.memoId}')`
                     } else {
                         clickHandler = `showView('pending-approvals'); loadPendingApprovals()`
                     }
@@ -7220,23 +7312,12 @@
                 } else if (notif.type === 'rdproject_completed') {
                     // For R&D Project Completed notifications, navigate to dashboard (sent-memos)
                     clickHandler = `handleRDProjectCompletedNotificationClick('${notif.memoId}', '${notif.id}')`
-                } else if (notif.memoObject || notif.memo) {
-
-                    const memoToUse = notif.memoObject || notif.memo
-                    const memoJson = escHtml(JSON.stringify(memoToUse)).replace(/"/g, '&quot;')
-
-                    // For received memos from system users, navigate to received-memos and show detail
-                    if (notif.memoType === 'received') {
-                        clickHandler = `showViewAndMemoDetail('received-memos', ${memoJson})`
-                    } else if (notif.memoType === 'sent') {
-                        // For sent memos, navigate to sent-memos and show detail
-                        clickHandler = `showViewAndMemoDetail('sent-memos', ${memoJson})`
-                    } else {
-                        // For all other memos (pending approval, etc), open detail modal
-                        clickHandler = `openMemoDetail(${memoJson})`
-                    }
+                } else if (notif.memoId && notif.memoType === 'received') {
+                    clickHandler = `openNotifMemo('received', '${notif.memoId}')`
+                } else if (notif.memoId && notif.memoType === 'sent') {
+                    clickHandler = `openNotifMemo('sent', '${notif.memoId}')`
                 } else if (notif.memoId) {
-
+                    // The notification no longer carries a copy of the memo: look it up by id
                     clickHandler = `viewNotificationMemo('${notif.memoId}')`
                 } else {
 
@@ -7302,6 +7383,11 @@
         // Translations object (imported from 0-translate.js)
         const translations = {
             th: {
+                submit: "ส่ง",
+                other: "อื่นๆ",
+                actions: "จัดการ",
+                follower: "ผู้ติดตาม",
+                clearBtn: "ล้าง",
                 dept_arch_NXT: "สถาปนิก NXT",
                 dept_sales_FFB: "ขาย FFB",
                 dept_mkt_FFB: "การตลาด FFB",
@@ -7923,6 +8009,11 @@
                 assignApprover: "กำหนดผู้อนุมัติ"
             },
             en: {
+                submit: "Submit",
+                other: "Other",
+                actions: "Actions",
+                follower: "Follower",
+                clearBtn: "Clear",
                 dept_arch_NXT: "Architect",
                 dept_sales_FFB: "Sales",
                 dept_mkt_FFB: "Marketing",
@@ -8539,7 +8630,7 @@
                 formTotal: "Grand Total",
                 formRemarks: "Remarks",
                 formCompany: "Company",
-                rcName: "Payer (ผู้เบิกจ่าย)",
+                rcName: "I, the undersigned (Payer)",
                 rcPosition: "Position",
                 rcCompanyBuyer: "Company (buyer / service recipient)",
                 rcFromDate: "Paid for company work from",
@@ -8653,6 +8744,7 @@
 
             // Apply translations to all visible elements
             applyTranslations()
+            i18nRetranslateAll()   // text that is not wired to data-translate (see I18N_PHRASES)
 
             // Refresh badges in real-time
             refreshBadgesOnLanguageChange()
@@ -8844,6 +8936,575 @@
             }
         })
 
+
+        // ═════════════════════════════════════════════════════
+        // Phrasebook translation (covers text that is NOT wired to data-translate)
+        // Static HTML leftovers, messages/labels built in JavaScript, tooltips (title), placeholders, native alert/confirm.
+        // How it works: a MutationObserver translates text nodes and title/placeholder/aria-label attributes as they appear,
+        // by exact match or by pattern ({0}, {1} = dynamic parts) against the pairs below plus every existing translation key.
+        // The original text is remembered, so switching language back and forth always works.
+        // To translate a new message: add  ['English text', 'ข้อความไทย']  to I18N_PHRASES (use {0},{1} for dynamic parts).
+        // Add data-no-i18n to an element to exclude it (e.g. user-entered content).
+        // ═════════════════════════════════════════════════════
+        const I18N_PHRASES = [
+            // ── static page text ──
+            ['Memorandum Online System', 'ระบบเมมโมออนไลน์'],
+            ['Username', 'ชื่อผู้ใช้'],
+            ['Department', 'ฝ่าย'],
+            ['or', 'หรือ'],
+            ['Loading activity...', 'กำลังโหลดกิจกรรม...'],
+            ['Refresh', 'รีเฟรช', '>'],
+            ['No sent memos yet.', 'ยังไม่มี memo ที่ส่ง'],
+            ['No received memos yet.', 'ยังไม่มี memo ที่ได้รับ'],
+            ['No pending approvals.', 'ไม่มีรายการรออนุมัติ'],
+            ['Loading recipients...', 'กำลังโหลดรายชื่อผู้รับ...'],
+            ['Uploading...', 'กำลังอัปโหลด...'],
+            ['Setup Required', 'ต้องตั้งค่าก่อน'],
+            ['— Select company —', '— เลือกบริษัท —'],
+            ['— Select a user —', '— เลือกผู้ใช้ —'],
+            ['-- Select user --', '-- เลือกผู้ใช้ --'],
+            ['Loading approvers...', 'กำลังโหลดผู้อนุมัติ...'],
+            ['Loading user access configurations...', 'กำลังโหลดการตั้งค่าสิทธิ์ผู้ใช้...'],
+            ['Wood', 'ไม้'],
+            ['Pulp', 'เยื่อ'],
+            ['Aluminum: strip/coil/sheet', 'อลูมิเนียม: เส้น/คอยล์/แผ่น'],
+            ['Forming steel', 'เหล็กฟอร์มมิ่ง'],
+            ['Equipment', 'อุปกรณ์'],
+            ['No.', 'ลำดับ'],
+            ['Description', 'รายละเอียด'],
+            ['Spec', 'สเปค'],
+            ['Quantity', 'จำนวน'],
+            ['Unit', 'หน่วย'],
+            ['Purpose', 'วัตถุประสงค์'],
+            ['Enter document number...', 'กรอกเลขที่เอกสาร...'],
+            ['Recipients...', 'ผู้รับ...'],
+            ['Enter rejection reason...', 'กรอกเหตุผลที่ปฏิเสธ...'],
+            ['Enter text here...', 'พิมพ์ข้อความที่นี่...'],
+            ['Payee / shop name...', 'ชื่อผู้รับเงิน / ร้านค้า...'],
+            ['Company / partnership name...', 'ชื่อบริษัท / ห้างหุ้นส่วน...'],
+            ['Please specify other purpose...', 'กรุณาระบุวัตถุประสงค์อื่นๆ...'],
+            ['Language', 'ภาษา'],
+            ['Settings', 'ตั้งค่า'],
+            ['Notifications', 'การแจ้งเตือน'],
+            ['Clear all', 'ล้างทั้งหมด'],
+            ['Toggle password visibility', 'แสดง/ซ่อนรหัสผ่าน'],
+            ['Refresh profile data', 'รีเฟรชข้อมูลโปรไฟล์'],
+            ['Delete signature', 'ลบลายเซ็น'],
+            ['Edit memo', 'แก้ไข memo'],
+            ['Delete memo', 'ลบ memo'],
+            ['Approve', 'อนุมัติ', '>'],
+            ['Reject', 'ปฏิเสธ', '>'],
+            ['Unlink', 'ยกเลิกการเชื่อมโยง'],
+            ['Mark as acknowledged', 'ทำเครื่องหมายว่ารับทราบ'],
+            ['Already acknowledged', 'รับทราบแล้ว'],
+            ['Fill engineering section', 'กรอกส่วนวิศวกรรม'],
+            ['Cancel engineering submission', 'ยกเลิกการส่งข้อมูลวิศวกรรม'],
+            ['Change role', 'เปลี่ยนบทบาท'],
+            ['Filter by memo type', 'กรองตามประเภท memo'],
+            ['Download / Open file', 'ดาวน์โหลด / เปิดไฟล์'],
+            ['Download', 'ดาวน์โหลด'],
+
+            // ── login / account / users ──
+            ['Login failed.', 'เข้าสู่ระบบไม่สำเร็จ'],
+            ['Password change failed.', 'เปลี่ยนรหัสผ่านไม่สำเร็จ'],
+            ['Updating departments...', 'กำลังอัปเดตฝ่าย...'],
+            ['Update failed.', 'อัปเดตไม่สำเร็จ'],
+            ['Departments updated successfully!', 'อัปเดตฝ่ายสำเร็จ!'],
+            ['Failed to approve user', 'อนุมัติผู้ใช้ไม่สำเร็จ'],
+            ['Failed to reject user', 'ปฏิเสธผู้ใช้ไม่สำเร็จ'],
+            ['User Approved: {0}', 'อนุมัติผู้ใช้แล้ว: {0}'],
+            ['User "{0}" has been approved.', 'อนุมัติผู้ใช้ "{0}" แล้ว'],
+            ['❌ User Rejected', '❌ ปฏิเสธผู้ใช้แล้ว'],
+            ['Registration for {0} has been rejected.', 'การสมัครของ {0} ถูกปฏิเสธ'],
+            ['User "{0}" has been deleted successfully', 'ลบผู้ใช้ "{0}" เรียบร้อยแล้ว'],
+            ['Success', 'สำเร็จ'],
+            ['Error', 'ข้อผิดพลาด'],
+            ['Error:', 'ข้อผิดพลาด:'],
+            ['Unknown error', 'ข้อผิดพลาดที่ไม่ทราบสาเหตุ'],
+            ['Unknown', 'ไม่ทราบ'],
+            ['Unassigned', 'ยังไม่ได้กำหนด'],
+            ['Not specified', 'ไม่ระบุ'],
+            ['Loading pending users...', 'กำลังโหลดผู้ใช้ที่รออนุมัติ...'],
+            ['Failed to load pending users.', 'โหลดผู้ใช้ที่รออนุมัติไม่สำเร็จ'],
+            ['Error loading linked profile:', 'โหลดโปรไฟล์ที่เชื่อมโยงไม่สำเร็จ:'],
+            ['Failed to unlink profile', 'ยกเลิกการเชื่อมโยงโปรไฟล์ไม่สำเร็จ'],
+            ['Profile unlinked successfully', 'ยกเลิกการเชื่อมโยงโปรไฟล์สำเร็จ'],
+            ['Profile Refresh Failed', 'รีเฟรชโปรไฟล์ไม่สำเร็จ'],
+            ['No results found', 'ไม่พบผลลัพธ์'],
+            ['No users found', 'ไม่พบผู้ใช้'],
+            ['Input', 'กรอกข้อมูล'],
+
+            // ── departments / links / followers ──
+            ['Loading departments...', 'กำลังโหลดฝ่าย...'],
+            ['Departments loaded successfully', 'โหลดฝ่ายสำเร็จ'],
+            ['Failed to load departments:', 'โหลดฝ่ายไม่สำเร็จ:'],
+            ['Please enter a department name', 'กรุณากรอกชื่อฝ่าย'],
+            ['Adding department...', 'กำลังเพิ่มฝ่าย...'],
+            ['Failed to add department', 'เพิ่มฝ่ายไม่สำเร็จ'],
+            ['Department added successfully', 'เพิ่มฝ่ายสำเร็จ'],
+            ['Please enter a sub-department name', 'กรุณากรอกชื่อแผนก'],
+            ['Adding sub-department...', 'กำลังเพิ่มแผนก...'],
+            ['Failed to add sub-department', 'เพิ่มแผนกไม่สำเร็จ'],
+            ['Sub-department added successfully', 'เพิ่มแผนกสำเร็จ'],
+            ['Failed to delete', 'ลบไม่สำเร็จ'],
+            ['Department deleted successfully', 'ลบฝ่ายสำเร็จ'],
+            ['Sub-department deleted successfully', 'ลบแผนกสำเร็จ'],
+            ['Loading structure...', 'กำลังโหลดโครงสร้าง...'],
+            ['Structure loaded successfully', 'โหลดโครงสร้างสำเร็จ'],
+            ['Failed to load structure:', 'โหลดโครงสร้างไม่สำเร็จ:'],
+            ['Please select a department', 'กรุณาเลือกฝ่าย'],
+            ['Please select a sub-department', 'กรุณาเลือกแผนก'],
+            ['Creating link...', 'กำลังสร้างการเชื่อมโยง...'],
+            ['Failed to create link', 'สร้างการเชื่อมโยงไม่สำเร็จ'],
+            ['Link created successfully', 'สร้างการเชื่อมโยงสำเร็จ'],
+            ['Failed to unlink', 'ยกเลิกการเชื่อมโยงไม่สำเร็จ'],
+            ['Failed to unlink.', 'ยกเลิกการเชื่อมโยงไม่สำเร็จ'],
+            ['Link removed successfully', 'ยกเลิกการเชื่อมโยงสำเร็จ'],
+            ['Please select a user.', 'กรุณาเลือกผู้ใช้'],
+            ['Please select a follower.', 'กรุณาเลือกผู้ติดตาม'],
+            ['Linking follower...', 'กำลังเชื่อมโยงผู้ติดตาม...'],
+            ['Failed to link.', 'เชื่อมโยงไม่สำเร็จ'],
+            ['Follower linked successfully!', 'เชื่อมโยงผู้ติดตามสำเร็จ!'],
+            ['No departments added yet', 'ยังไม่มีฝ่าย'],
+            ['No sub-departments added yet', 'ยังไม่มีแผนก'],
+            ['All Departments', 'ทุกฝ่าย'],
+            ['All Sub-departments', 'ทุกแผนก'],
+            ['ไม่ระบุแผนก', 'No department specified'],
+            ['Fetching follower data...', 'กำลังดึงข้อมูลผู้ติดตาม...'],
+            ['Failed to load followers.', 'โหลดผู้ติดตามไม่สำเร็จ'],
+            ['Broadcasting to all followers...', 'กำลังส่งประกาศถึงผู้ติดตามทั้งหมด...'],
+            ['Please enter a broadcast message.', 'กรุณากรอกข้อความประกาศ'],
+            ['Broadcast failed.', 'ส่งประกาศไม่สำเร็จ'],
+            ['No followers to broadcast to.', 'ไม่มีผู้ติดตามที่จะส่งประกาศถึง'],
+            ['Broadcast complete — {0} sent, {1} failed, {2} total.', 'ส่งประกาศเสร็จสิ้น — สำเร็จ {0}, ล้มเหลว {1}, ทั้งหมด {2}'],
+
+            // ── compose / send ──
+            ['Please enter a memorandum title.', 'กรุณากรอกหัวข้อ memo'],
+            ['Please select a memorandum type.', 'กรุณาเลือกประเภท memo'],
+            ['Please enter a message body.', 'กรุณากรอกเนื้อหา'],
+            ['Please select at least one recipient.', 'กรุณาเลือกผู้รับอย่างน้อย 1 คน'],
+            ['Please select at least one recipient', 'กรุณาเลือกผู้รับอย่างน้อย 1 คน'],
+            ['Dispatching to {0} recipient...', 'กำลังส่งถึงผู้รับ {0} คน...'],
+            ['Dispatching to {0} recipients...', 'กำลังส่งถึงผู้รับ {0} คน...'],
+            ['Memorandum sent to {0} recipient successfully!', 'ส่ง memo ถึงผู้รับ {0} คนสำเร็จ!'],
+            ['Memorandum sent to {0} recipients successfully!', 'ส่ง memo ถึงผู้รับ {0} คนสำเร็จ!'],
+            ['Sent to {0} recipients, failed for {1}', 'ส่งถึงผู้รับ {0} คน, ล้มเหลว {1} คน'],
+            ['Failed to send to all recipients', 'ส่งไม่สำเร็จทุกคน'],
+            ['ส่ง Memo ล้มเหลว', 'Failed to send memo'],
+            ['ไม่สามารถส่ง "{0}" ได้', 'Could not send "{0}"'],
+            ['ได้รับ Memo ใหม่', 'New memo received'],
+            ['"{0}" จาก {1}', '"{0}" from {1}'],
+            ['เลขเอกสารที่แสดงตอนเขียน ({0}) ใช้ไม่ได้แล้ว (ถูกใช้ไปแล้วหรือขึ้นปีใหม่) ระบบจึงออกเลขใหม่ให้: {1}', 'The document number shown while composing ({0}) can no longer be used (already taken, or the year changed), so the system issued a new one: {1}'],
+            ['เลขที่โครงการที่แสดงตอนกรอก ({0}) ใช้ไม่ได้แล้ว (ถูกใช้ไปแล้วหรือขึ้นปีใหม่) ระบบจึงออกเลขใหม่ให้: {1}', 'The project number shown while filling in ({0}) can no longer be used (already taken, or the year changed), so the system issued a new one: {1}'],
+            ['เลขที่เอกสารที่แสดงตอนกรอก ({0}) ใช้ไม่ได้แล้ว (ถูกใช้ไปแล้วหรือขึ้นปีใหม่) ระบบจึงออกเลขใหม่ให้: {1}', 'The document number shown while filling in ({0}) can no longer be used (already taken, or the year changed), so the system issued a new one: {1}'],
+            ['Failed to get document number', 'ขอเลขที่เอกสารไม่สำเร็จ'],
+            ['Failed to generate document number', 'สร้างเลขที่เอกสารไม่สำเร็จ'],
+            ['No recipients available', 'ไม่มีผู้รับให้เลือก'],
+            ['Error loading recipients', 'โหลดรายชื่อผู้รับไม่สำเร็จ'],
+            ['Invalid form', 'แบบฟอร์มไม่ถูกต้อง'],
+            ['Sending CC...', 'กำลังส่งสำเนา...'],
+            ['Failed to send CC', 'ส่งสำเนาไม่สำเร็จ'],
+            ['CC memo sent', 'ส่งสำเนา memo แล้ว'],
+            ['สำเนา: {0}', 'Copy: {0}'],
+
+            // ── R&D / raw material / sample product ──
+            ['Please fill in at least one engineering field', 'กรุณากรอกข้อมูลวิศวกรรมอย่างน้อย 1 ช่อง'],
+            ['Submitting engineering section...', 'กำลังส่งส่วนวิศวกรรม...'],
+            ['Engineering memo not found', 'ไม่พบ memo ส่วนวิศวกรรม'],
+            ['Engineering section submitted successfully!', 'ส่งส่วนวิศวกรรมสำเร็จ!'],
+            ['Failed to submit engineering section', 'ส่งส่วนวิศวกรรมไม่สำเร็จ'],
+            ['Engineering submission cancelled. You can fill it in again.', 'ยกเลิกการส่งข้อมูลวิศวกรรมแล้ว สามารถกรอกใหม่ได้'],
+            ['Failed to cancel engineering submission', 'ยกเลิกการส่งข้อมูลวิศวกรรมไม่สำเร็จ'],
+            ['Cancel the submitted engineering data? The data will be deleted and the project returns to "Waiting for engineer".', 'ยกเลิกข้อมูลวิศวกรรมที่ส่งแล้วหรือไม่? ข้อมูลจะถูกลบและโครงการจะกลับไปสถานะ "รอวิศวกร"'],
+            ['Error: Form status element not found. Please refresh the page.', 'ข้อผิดพลาด: ไม่พบส่วนแสดงสถานะของฟอร์ม กรุณารีเฟรชหน้า'],
+            ['Please fill in all required fields', 'กรุณากรอกข้อมูลที่จำเป็นให้ครบ'],
+            ['Submitting project...', 'กำลังส่งโครงการ...'],
+            ['R&D Project submitted successfully!', 'ส่งโครงการ R&D สำเร็จ!'],
+            ['Failed to submit project', 'ส่งโครงการไม่สำเร็จ'],
+            ['Submitting raw material request...', 'กำลังส่งคำขอวัตถุดิบ...'],
+            ['Please specify the purpose', 'กรุณาระบุวัตถุประสงค์'],
+            ['Raw material request submitted successfully!', 'ส่งคำขอวัตถุดิบสำเร็จ!'],
+            ['Error submitting request', 'ส่งคำขอไม่สำเร็จ'],
+            ['Failed to submit request', 'ส่งคำขอไม่สำเร็จ'],
+            ['Please specify other purpose', 'กรุณาระบุวัตถุประสงค์อื่นๆ'],
+            ['Please specify product type', 'กรุณาระบุประเภทสินค้า'],
+            ['Submitting request...', 'กำลังส่งคำขอ...'],
+            ['Sample product request submitted successfully!', 'ส่งคำขอสินค้าตัวอย่างสำเร็จ!'],
+            ['Failed to load roles:', 'โหลดบทบาทไม่สำเร็จ:'],
+            ['Please select an approver', 'กรุณาเลือกผู้อนุมัติ'],
+            ['Please select an engineer first', 'กรุณาเลือกวิศวกรก่อน'],
+            ['Please select an engineer', 'กรุณาเลือกวิศวกร'],
+            ['Please select an approver first', 'กรุณาเลือกผู้อนุมัติก่อน'],
+            ['Please select a first approver', 'กรุณาเลือกผู้อนุมัติคนที่ 1'],
+            ['Saving...', 'กำลังบันทึก...'],
+            ['Approver set successfully!', 'ตั้งผู้อนุมัติสำเร็จ!'],
+            ['Failed to set approver', 'ตั้งผู้อนุมัติไม่สำเร็จ'],
+            ['Engineer set successfully!', 'ตั้งวิศวกรสำเร็จ!'],
+            ['Failed to set engineer', 'ตั้งวิศวกรไม่สำเร็จ'],
+            ['First Approver set successfully!', 'ตั้งผู้อนุมัติคนที่ 1 สำเร็จ!'],
+            ['Failed to set first approver', 'ตั้งผู้อนุมัติคนที่ 1 ไม่สำเร็จ'],
+            ['Please select user and department', 'กรุณาเลือกผู้ใช้และฝ่าย'],
+            ['Approver assigned successfully!', 'กำหนดผู้อนุมัติสำเร็จ!'],
+            ['Error adding approver', 'เพิ่มผู้อนุมัติไม่สำเร็จ'],
+            ['Error removing approver', 'ลบผู้อนุมัติไม่สำเร็จ'],
+            ['No approvers assigned yet', 'ยังไม่ได้กำหนดผู้อนุมัติ'],
+            ['No department-specific approvers yet', 'ยังไม่มีผู้อนุมัติเฉพาะฝ่าย'],
+            ['Error loading approvers', 'โหลดผู้อนุมัติไม่สำเร็จ'],
+            ['Users in this department', 'ผู้ใช้ในฝ่ายนี้'],
+            ['Other users', 'ผู้ใช้อื่น'],
+            ['Error loading tab access', 'โหลดสิทธิ์การเข้าถึงแท็บไม่สำเร็จ'],
+            ['Can view all tabs', 'ดูได้ทุกแท็บ'],
+            ['Using default access', 'ใช้สิทธิ์เริ่มต้น'],
+            ['Engineering', 'วิศวกรรม'],
+            ['วิศวกรรม', 'Engineering'],
+            ['อื่นๆ', 'Other'],
+            ['เปิดวัตถุดิบใหม่ของบริษัทฯ', 'Open a new raw material for the company'],
+            ['เบิกไปให้ลูกค้า', 'Withdrawn for customer'],
+            ['ข้อมูลโครงการ', 'Project information'],
+            ['ข้อมูลเอกสาร', 'Document information'],
+            ['ข้อมูลลูกค้า', 'Customer information'],
+            ['รายละเอียดเพิ่มเติม', 'Additional details'],
+            ['รายการสินค้า', 'Product items'],
+            ['เลขที่เอกสาร', 'Document No.'],
+            ['วันที่', 'Date'],
+            ['วัตถุประสงค์', 'Purpose'],
+            ['ชื่อลูกค้า', 'Customer name'],
+            ['วันที่ต้องการ', 'Required date'],
+            ['ประเภทสินค้า', 'Product type'],
+            ['หมายเหตุ', 'Remarks'],
+            ['ผู้ส่ง', 'Sender'],
+            ['Customer Name', 'ชื่อลูกค้า'],
+            ['Required Date', 'วันที่ต้องการ'],
+            ['Product Type', 'ประเภทสินค้า'],
+            ['Remarks', 'หมายเหตุ'],
+            ['Document No', 'เลขที่เอกสาร'],
+            ['Project Number', 'เลขที่โครงการ'],
+            ['Project Name', 'ชื่อโครงการ'],
+            ['Division', 'ฝ่าย'],
+            ['Specification', 'รายละเอียด'],
+            ['Conditions', 'เงื่อนไข'],
+            ['Shop Name', 'ชื่อร้าน/บริษัท'],
+            ['Product Sample', 'ตัวอย่างผลิตภัณฑ์'],
+            ['Target Customer', 'ลูกค้ากลุ่มเป้าหมาย'],
+            ['Customer Address', 'ข้อมูลติดต่อลูกค้า'],
+            ['Monthly Quantity', 'ปริมาณรายเดือน'],
+            ['Unit Sale Price', 'ราคาขายต่อหน่วย'],
+            ['Monthly Sales Revenue', 'รายได้ขายรายเดือน'],
+            ['Purchase Sale Terms', 'เงื่อนไขการซื้อขาย'],
+            ['Raw Material Cost', 'ต้นทุนวัตถุดิบ'],
+            ['Other Cost', 'ต้นทุนอื่นๆ'],
+            ['Production Cost', 'ต้นทุนการผลิต'],
+            ['Total Cost', 'ต้นทุนรวม'],
+            ['Break-even Point', 'จุดคุ้มทุน'],
+            ['Supplier Name', 'ชื่อซัพพลายเออร์'],
+            ['Supplier Contact', 'ข้อมูลติดต่อซัพพลายเออร์'],
+            ['Material Name', 'ชื่อวัตถุดิบ'],
+            ['Price', 'ราคา'],
+            ['Date', 'วันที่'],
+            ['Purpose', 'วัตถุประสงค์'],
+            ['From', 'จาก'],
+            ['Sent By', 'ส่งโดย'],
+            ['Attachment', 'ไฟล์แนบ'],
+            ['File', 'ไฟล์'],
+            ['Source memo: {0}', 'memo ต้นทาง: {0}'],
+            ['General memo', 'memo ทั่วไป'],
+            ['Raw Material Request', 'คำขอวัตถุดิบ'],
+            ['Sample Product Request', 'คำขอสินค้าตัวอย่าง'],
+            ['Petty Cash Voucher', 'ใบสำคัญจ่ายเงินสดย่อย'],
+            ['Receipt Certificate', 'ใบรับรองแทนใบเสร็จรับเงิน'],
+            ['ใบสำคัญจ่ายเงินสดย่อย', 'Petty Cash Voucher'],
+            ['ใบรับรองแทนใบเสร็จรับเงิน', 'Receipt Certificate'],
+            ['Other', 'อื่นๆ'],
+            ['Memorandum', 'บันทึกข้อความ'],
+            ['เพื่อโปรดทราบ', 'For your information'],
+            ['เพื่อโปรดดำเนินการ', 'For action'],
+            ['เพื่อโปรดอนุมัติ', 'For approval'],
+            ['เพื่อโปรดพิจารณา', 'For consideration'],
+
+            // ── lists / statuses / detail ──
+            ['Fetching sent memorandums...', 'กำลังดึงรายการ memo ที่ส่ง...'],
+            ['Failed to load sent memos.', 'โหลด memo ที่ส่งไม่สำเร็จ'],
+            ['Fetching received memorandums...', 'กำลังดึงรายการ memo ที่ได้รับ...'],
+            ['Failed to load received memos.', 'โหลด memo ที่ได้รับไม่สำเร็จ'],
+            ['Fetching memos awaiting your approval...', 'กำลังดึง memo ที่รอการอนุมัติของคุณ...'],
+            ['Failed to load pending approvals.', 'โหลดรายการรออนุมัติไม่สำเร็จ'],
+            ['Error loading approvals', 'โหลดรายการอนุมัติไม่สำเร็จ'],
+            ['No activity logged yet.', 'ยังไม่มีบันทึกกิจกรรม'],
+            ['Deleted memo', 'ลบ memo'],
+            ['Unknown Activity', 'กิจกรรมที่ไม่ทราบ'],
+            ['Unable to load activity...', 'ไม่สามารถโหลดกิจกรรมได้...'],
+            ['Loading from Firebase...', 'กำลังโหลดจาก Firebase...'],
+            ['Clear Logs Failed', 'ล้างบันทึกไม่สำเร็จ'],
+            ['✓ Logs cleared and backed up {0} entries saved', '✓ ล้างบันทึกแล้ว และสำรองไว้ {0} รายการ'],
+            ['ส่งแล้ว', 'Sent'],
+            ['รอการอนุมัติ', 'Pending approval'],
+            ['อนุมัติ', 'Approved'],
+            ['ปฏิเสธ', 'Rejected'],
+            ['รอวิศวกร', 'Waiting for engineer'],
+            ['✓ {0}/{1} อ่านแล้ว', '✓ {0}/{1} read'],
+            ['อนุมัติขั้นที่ 1 แล้ว - รอการอนุมัติขั้นที่ 2 (Step 2/2)', 'Step 1 approved - awaiting step 2 approval (Step 2/2)'],
+            ['รอการอนุมัติ - ขั้นที่ 1/2 (First Approver)', 'Pending approval - step 1/2 (First Approver)'],
+            ['รอการอนุมัติ - ขั้นที่ 2/2 (Second Approver)', 'Pending approval - step 2/2 (Second Approver)'],
+            ['Memo no longer available', 'memo นี้ไม่มีอยู่แล้ว'],
+            ['Not Found', 'ไม่พบ'],
+            ['Memo not found', 'ไม่พบ memo'],
+            ['Failed to open memo:', 'เปิด memo ไม่สำเร็จ:'],
+            ['Failed to approve memo', 'อนุมัติ memo ไม่สำเร็จ'],
+            ['Error approving memo', 'เกิดข้อผิดพลาดในการอนุมัติ memo'],
+            ['Error rejecting memo', 'เกิดข้อผิดพลาดในการปฏิเสธ memo'],
+            ['Error approving R&D project', 'เกิดข้อผิดพลาดในการอนุมัติโครงการ R&D'],
+            ['Error approving raw material request', 'เกิดข้อผิดพลาดในการอนุมัติคำขอวัตถุดิบ'],
+            ['Error rejecting R&D project', 'เกิดข้อผิดพลาดในการปฏิเสธโครงการ R&D'],
+            ['Error rejecting raw material request', 'เกิดข้อผิดพลาดในการปฏิเสธคำขอวัตถุดิบ'],
+            ['Failed: {0}', 'ไม่สำเร็จ: {0}'],
+            ['Enter rejection reason:', 'กรอกเหตุผลที่ปฏิเสธ:'],
+            ['Reject Memo', 'ปฏิเสธ Memo'],
+            ['Content copied to clipboard!', 'คัดลอกเนื้อหาแล้ว!'],
+            ['Failed to copy', 'คัดลอกไม่สำเร็จ'],
+            ['ไม่สามารถเปิดหน้าต่างพิมพ์ได้ กรุณาอนุญาต popup สำหรับเว็บไซต์นี้แล้วลองใหม่อีกครั้ง', 'Unable to open the print window. Please allow pop-ups for this site and try again.'],
+
+            // ── edit / delete / attachments ──
+            ['เฉพาะแอดมินหรือผู้ส่ง (ก่อนอนุมัติ) เท่านั้นที่แก้ไขได้', 'Only admins or the sender (before approval) can edit'],
+            ['ไม่พบข้อมูลฟอร์มสำหรับแก้ไข', 'Form data for editing was not found'],
+            ['กำลังอัปโหลดไฟล์ รอให้เสร็จก่อนบันทึก', 'Files are uploading, please wait until finished before saving'],
+            ['Only admins or memo senders (before approval) can edit', 'เฉพาะแอดมินหรือผู้ส่ง memo (ก่อนอนุมัติ) เท่านั้นที่แก้ไขได้'],
+            ['Only admins or memo senders (before approval) can delete', 'เฉพาะแอดมินหรือผู้ส่ง memo (ก่อนอนุมัติ) เท่านั้นที่ลบได้'],
+            ['Saving changes...', 'กำลังบันทึกการเปลี่ยนแปลง...'],
+            ['Failed to save memo', 'บันทึก memo ไม่สำเร็จ'],
+            ['Memo updated successfully', 'อัปเดต memo สำเร็จ'],
+            ['Document number, title and content are required', 'ต้องกรอกเลขที่เอกสาร หัวข้อ และเนื้อหา'],
+            ['Document number "{0}" is already in use', 'เลขที่เอกสาร "{0}" ถูกใช้แล้ว'],
+            ['Are you sure you want to delete this memorandum? This action cannot be undone.', 'ต้องการลบ memo นี้ใช่หรือไม่? ไม่สามารถย้อนกลับได้'],
+            ['Deleting memo...', 'กำลังลบ memo...'],
+            ['Failed to delete memo', 'ลบ memo ไม่สำเร็จ'],
+            ['Memo deleted successfully', 'ลบ memo สำเร็จ'],
+            ['"{0}" is not a valid image file', '"{0}" ไม่ใช่ไฟล์รูปภาพ'],
+            ['"{0}" file type not allowed', 'ไม่อนุญาตไฟล์ประเภทของ "{0}"'],
+            ['"{0}" exceeds 10MB limit', '"{0}" เกินขนาด 10MB'],
+            ['{0} image(s) uploaded successfully', 'อัปโหลดรูปภาพ {0} รูปสำเร็จ'],
+            ['{0} file(s) uploaded successfully', 'อัปโหลดไฟล์ {0} ไฟล์สำเร็จ'],
+            ['Error uploading images:', 'อัปโหลดรูปภาพไม่สำเร็จ:'],
+            ['Error uploading files:', 'อัปโหลดไฟล์ไม่สำเร็จ:'],
+            ['Image removed', 'ลบรูปภาพแล้ว'],
+            ['File removed', 'ลบไฟล์แล้ว'],
+            ['Upload failed for {0}', 'อัปโหลด {0} ไม่สำเร็จ'],
+            ['Upload error for {0}', 'เกิดข้อผิดพลาดในการอัปโหลด {0}'],
+            ['Upload failed', 'อัปโหลดไม่สำเร็จ'],
+            ['Uploading signature...', 'กำลังอัปโหลดลายเซ็น...'],
+            ['Signature uploaded successfully!', 'อัปโหลดลายเซ็นสำเร็จ!'],
+            ['Failed to upload signature', 'อัปโหลดลายเซ็นไม่สำเร็จ'],
+            ['Failed to save signature', 'บันทึกลายเซ็นไม่สำเร็จ'],
+            ['Are you sure you want to delete your signature?', 'ต้องการลบลายเซ็นของคุณใช่หรือไม่?'],
+            ['Signature deleted', 'ลบลายเซ็นแล้ว'],
+            ['Failed to delete signature', 'ลบลายเซ็นไม่สำเร็จ'],
+            ['ไฟล์แนบ / รูปภาพ (แก้ไขได้ ลบรูปเดิมหรือเพิ่มใหม่)', 'Attachments / images (editable: remove existing or add new)'],
+            ['รูปภาพ ({0})', 'Images ({0})'],
+            ['ไฟล์เอกสาร ({0})', 'Documents ({0})'],
+            ['รูปภาพ {0}', 'Images {0}'],
+            ['ไฟล์แนบ {0}', 'Attached files {0}'],
+            ['รูปภาพ', 'Images'],
+            ['ไฟล์แนบ', 'Attachments'],
+            ['ลบรูปนี้', 'Remove this image'],
+            ['ลบไฟล์นี้', 'Remove this file'],
+            ['เพิ่มรูปภาพ', 'Add images'],
+            ['เพิ่มไฟล์', 'Add files'],
+            ['กำลังอัปโหลด...', 'Uploading...'],
+            ['มีการเปลี่ยนแปลงไฟล์แนบ — กด Save Changes เพื่อบันทึก', 'Attachments changed — click Save Changes to save'],
+            ['"{0}" ไม่ใช่ไฟล์รูปภาพ', '"{0}" is not an image file'],
+            ['"{0}" ประเภทไฟล์ไม่รองรับ', '"{0}" file type is not supported'],
+            ['"{0}" ใหญ่เกิน 10MB', '"{0}" is larger than 10MB'],
+            ['อัปโหลดไม่สำเร็จ: {0}', 'Upload failed: {0}'],
+
+            // ── notifications written by the server ──
+            ['Memo Requires Approval', 'Memo รอการอนุมัติ'],
+            ['Memo Awaiting Approval', 'Memo กำลังรอการอนุมัติ'],
+            ['Memo กำลังรอการอนุมัติ', 'Memo Awaiting Approval'],
+            ['"{0}" from {1} requires your approval', '"{0}" จาก {1} รอการอนุมัติจากคุณ'],
+            ['"{0}" กำลังรอการอนุมัติ', '"{0}" is awaiting approval'],
+            ['Memo ได้รับการอนุมัติแล้ว', 'Memo approved'],
+            ['"{0}" ได้รับการอนุมัติจาก {1}', '"{0}" was approved by {1}'],
+            ['Memo ถูกปฏิเสธ', 'Memo rejected'],
+            ['"{0}" ถูกปฏิเสธโดย {1}: {2}', '"{0}" was rejected by {1}: {2}'],
+            ['ส่ง Memo สำเร็จ', 'Memo sent'],
+            ['ส่ง "{0}" ไปยัง {1}', 'Sent "{0}" to {1}'],
+            ['ขอสินค้าตัวอย่าง', 'Sample product request'],
+            ['ขอสินค้าตัวอย่างจาก {0}', 'Sample product request from {0}'],
+            ['New User Registration', 'การสมัครผู้ใช้ใหม่'],
+            ['R&D Project Awaiting Review', 'โครงการ R&D รอการตรวจสอบ'],
+            ['R&D Project Awaiting Engineering Review', 'โครงการ R&D รอวิศวกรตรวจสอบ'],
+            ['R&D Project Final Approval', 'โครงการ R&D รออนุมัติขั้นสุดท้าย'],
+            ['R&D Project Approved', 'โครงการ R&D อนุมัติแล้ว'],
+            ['R&D Project Rejected', 'โครงการ R&D ถูกปฏิเสธ'],
+            ['R&D Project Completed', 'โครงการ R&D เสร็จสมบูรณ์'],
+            ['R&D Project: {0}', 'โครงการ R&D: {0}'],
+            ['R&D Project: {0} - Final Approval', 'โครงการ R&D: {0} - อนุมัติขั้นสุดท้าย'],
+            ['R&D Project: {0} - Engineering Review', 'โครงการ R&D: {0} - ตรวจสอบโดยวิศวกร'],
+            ['Raw Material Request: {0}', 'คำขอวัตถุดิบ: {0}'],
+            ['Raw Material Request from {0}', 'คำขอวัตถุดิบจาก {0}'],
+            ['Raw Material Request Submitted: {0}', 'ส่งคำขอวัตถุดิบแล้ว: {0}'],
+            ['Raw Material Request Approved: {0}', 'คำขอวัตถุดิบอนุมัติแล้ว: {0}'],
+            ['Raw Material Request Rejected: {0}', 'คำขอวัตถุดิบถูกปฏิเสธ: {0}'],
+            ['Raw material request for: {0} (Step 1/2 - First approval)', 'คำขอวัตถุดิบ: {0} (ขั้นที่ 1/2 - อนุมัติครั้งแรก)'],
+            ['Raw material request for: {0} (Step 2/2)', 'คำขอวัตถุดิบ: {0} (ขั้นที่ 2/2)'],
+            ['Submitted - Awaiting approval from {0} (Step 1/2)', 'ส่งแล้ว - รอการอนุมัติจาก {0} (ขั้นที่ 1/2)'],
+            ['Your raw material request ({0}) has been approved and sent to {1}', 'คำขอวัตถุดิบของคุณ ({0}) ได้รับการอนุมัติและส่งถึง {1} แล้ว'],
+            ['Your raw material request ({0}) has been rejected', 'คำขอวัตถุดิบของคุณ ({0}) ถูกปฏิเสธ'],
+            ['Request has been sent to {0}', 'ส่งคำขอถึง {0} แล้ว'],
+            ['Project submitted to {0} for marketing review', 'ส่งโครงการถึง {0} เพื่อตรวจสอบด้านการตลาดแล้ว'],
+            ['New user "{0}" registered and is awaiting approval', 'ผู้ใช้ใหม่ "{0}" สมัครแล้วและรอการอนุมัติ']
+        ]
+
+        const I18N_SKIP_TAGS = /^(SCRIPT|STYLE|TEXTAREA|NOSCRIPT|CODE|PRE|INPUT|SELECT)$/
+        const I18N_ATTRS = ['title', 'placeholder', 'aria-label']
+        const i18nState = { built: false, th2en: new Map(), en2th: new Map(), patThToEn: [], patEnToTh: [], cache: { th: new Map(), en: new Map() }, observer: null, busy: false }
+
+        function i18nNorm(s) { return String(s).replace(/\s+/g, ' ').trim() }
+
+        function i18nBuild() {
+            if (i18nState.built) return
+            i18nState.built = true
+            const pairs = I18N_PHRASES.slice()
+            // every existing data-translate pair is also a phrase pair (so JS text that repeats a label gets translated too)
+            const th = translations.th || {}, en = translations.en || {}
+            Object.keys(th).forEach(k => {
+                if (typeof th[k] === 'string' && typeof en[k] === 'string') pairs.push([en[k], th[k]])
+            })
+            const compile = (tpl) => {
+                const names = []
+                const src = i18nNorm(tpl).replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{(\d+)\}/g, (m, n) => { names.push(Number(n)); return '([\\s\\S]+?)' })
+                return { re: new RegExp('^' + src + '$'), names }
+            }
+            const hasThai = (s) => /[\u0E00-\u0E7F]/.test(s)
+            pairs.forEach(([a, b, dir]) => {
+                let e = i18nNorm(a), t = i18nNorm(b)
+                if (hasThai(e) && !hasThai(t)) { const x = e; e = t; t = x }   // pairs may be written in either order
+                if (!e || !t || e === t) return
+                if (dir === '>') { if (!/\{\d+\}/.test(e) && !i18nState.en2th.has(e)) i18nState.en2th.set(e, t); return }   // English -> Thai only
+                if (/\{\d+\}/.test(e) || /\{\d+\}/.test(t)) {
+                    i18nState.patEnToTh.push({ ...compile(e), out: t })
+                    i18nState.patThToEn.push({ ...compile(t), out: e })
+                } else {
+                    if (!i18nState.en2th.has(e)) i18nState.en2th.set(e, t)
+                    if (!i18nState.th2en.has(t)) i18nState.th2en.set(t, e)
+                }
+            })
+        }
+
+        // Translate one piece of text into the current language (returns the same text when nothing matches)
+        function tx(text) {
+            if (typeof text !== 'string' || text.length < 2 || text.length > 600) return text
+            i18nBuild()
+            const lang = currentLanguage === 'en' ? 'en' : 'th'
+            const cache = i18nState.cache[lang]
+            const lead = text.match(/^\s*/)[0], trail = text.match(/\s*$/)[0]
+            const core = i18nNorm(text)
+            if (!core || !/[A-Za-z\u0E00-\u0E7F]/.test(core)) return text
+            let out = cache.get(core)
+            if (out === undefined) {
+                const exact = lang === 'th' ? i18nState.en2th : i18nState.th2en
+                const pats = lang === 'th' ? i18nState.patEnToTh : i18nState.patThToEn
+                out = exact.get(core) || null
+                if (!out) {
+                    for (const p of pats) {
+                        const m = core.match(p.re)
+                        if (m) { out = p.out.replace(/\{(\d+)\}/g, (x, n) => { const idx = p.names.indexOf(Number(n)); return idx >= 0 ? m[idx + 1] : x }); break }
+                    }
+                }
+                if (!out) {                         // "Some label: dynamic text"
+                    const m = core.match(/^([^:]{3,80}:)\s*([\s\S]+)$/)
+                    if (m && exact.get(m[1])) out = exact.get(m[1]) + ' ' + m[2]
+                }
+                out = out || core
+                if (cache.size > 6000) cache.clear()
+                cache.set(core, out)
+            }
+            return out === core ? text : lead + out + trail
+        }
+
+        function i18nHasKey(el) {
+            // an element wired to a REAL translation key is handled by applyTranslations; modal elements that carry a raw message as key are not
+            const holder = el.closest ? el.closest('[data-translate]') : null
+            if (!holder) return false
+            const key = holder.getAttribute('data-translate')
+            return !!(translations.th && translations.th[key]) || !!(translations.en && translations.en[key])
+        }
+
+        function i18nSkipEl(el) {
+            if (!el || I18N_SKIP_TAGS.test(el.tagName)) return true
+            if (el.closest && el.closest('[data-no-i18n], .material-symbols-outlined, [contenteditable="true"]')) return true
+            return i18nHasKey(el)
+        }
+
+        function i18nTextNode(node) {
+            const p = node.parentElement
+            if (!p || i18nSkipEl(p)) return
+            const cur = node.nodeValue
+            const rec = node.__i18n
+            const orig = rec && rec.out === cur ? rec.orig : cur
+            const out = tx(orig)
+            if (out !== cur) { node.nodeValue = out }
+            node.__i18n = out !== orig ? { orig, out } : null
+        }
+
+        function i18nAttrs(el) {
+            if (!el || el.nodeType !== 1) return
+            if (el.closest && el.closest('[data-no-i18n]')) return
+            I18N_ATTRS.forEach(a => {
+                if (!el.hasAttribute(a)) return
+                if (a === 'placeholder' && el.hasAttribute('data-translate') && i18nHasKey(el)) return   // handled by applyTranslations
+                const cur = el.getAttribute(a)
+                const store = el.__i18nA || (el.__i18nA = {})
+                const rec = store[a]
+                const orig = rec && rec.out === cur ? rec.orig : cur
+                const out = tx(orig)
+                if (out !== cur) el.setAttribute(a, out)
+                store[a] = out !== orig ? { orig, out } : null
+            })
+        }
+
+        function i18nWalk(root) {
+            if (!root) return
+            if (root.nodeType === 3) { i18nTextNode(root); return }
+            if (root.nodeType !== 1) return
+            if (I18N_SKIP_TAGS.test(root.tagName) && root.tagName !== 'SELECT' && root.tagName !== 'INPUT') return
+            if (root.hasAttribute && (root.hasAttribute('title') || root.hasAttribute('placeholder') || root.hasAttribute('aria-label'))) i18nAttrs(root)
+            root.querySelectorAll('[title],[placeholder],[aria-label]').forEach(i18nAttrs)
+            const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+            let n
+            const list = []
+            while ((n = w.nextNode())) list.push(n)
+            list.forEach(i18nTextNode)
+        }
+
+        function i18nRetranslateAll() {
+            i18nState.cache = { th: new Map(), en: new Map() }
+            i18nWalk(document.body)
+        }
+
+        function i18nStart() {
+            if (i18nState.observer || !document.body) return
+            i18nBuild()
+            i18nState.observer = new MutationObserver(muts => {
+                for (const m of muts) {
+                    if (m.type === 'childList') m.addedNodes.forEach(i18nWalk)
+                    else if (m.type === 'characterData') i18nTextNode(m.target)
+                    else if (m.type === 'attributes') i18nAttrs(m.target)
+                }
+            })
+            i18nState.observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: I18N_ATTRS })
+            i18nWalk(document.body)
+        }
+
+        // native dialogs
+        ;['alert', 'confirm', 'prompt'].forEach(name => {
+            const orig = window[name] && window[name].bind(window)
+            if (!orig) return
+            window[name] = function (msg, ...rest) { return orig(typeof msg === 'string' ? tx(msg) : msg, ...rest) }
+        })
+
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', i18nStart)
+        else i18nStart()
+
         // Initialize language when page loads
         window.addEventListener('load', initializeLanguage)
 
@@ -8931,6 +9592,39 @@
         }
 
         // ── View Memo from Notification ─────────────
+        // Open the memo a notification points to. Notifications only store memoId (no embedded copy of the memo),
+        // so the memo is looked up in the already-loaded lists first, then fetched fresh.
+        async function openNotifMemo(mode, memoId) {
+            const panel = document.getElementById('notificationPanel')
+            if (panel) panel.style.display = 'none'
+            const find = arr => (arr || []).find(m => m && m.memoId === memoId)
+            const getList = async (url, key) => {
+                const r = await fetch(url, { headers: { 'Authorization': `Bearer ${authToken}` } })
+                if (!r.ok) return []
+                const d = await r.json()
+                return d[key] || []
+            }
+            try {
+                let memo = null
+                if (mode === 'pending') {
+                    memo = find(await getList('/memos/pending-approval', 'pendingMemos'))
+                    if (memo) { showView('pending-approvals'); loadPendingApprovals(true); openMemoDetail(memo); return }
+                } else if (mode === 'received') {
+                    memo = find(cachedReceivedMemos) || find(await getList('/received-memos', 'memos'))
+                    if (memo) { showViewAndMemoDetail('received-memos', memo); return }
+                } else if (mode === 'sent' || mode === 'dashboard') {
+                    memo = find(cachedSentMemos) || find(await getList('/sent-memos', 'memos'))
+                    if (memo) {
+                        if (mode === 'dashboard') { showView('dashboard'); openMemoDetail(memo) }
+                        else showViewAndMemoDetail('sent-memos', memo)
+                        return
+                    }
+                }
+            } catch (e) { console.warn('openNotifMemo failed, using fallback lookup:', e.message) }
+            if (mode === 'dashboard') showView('dashboard')
+            viewNotificationMemo(memoId)
+        }
+
         async function viewNotificationMemo(memoId) {
 
             document.getElementById('notificationPanel').style.display = 'none'
@@ -12263,10 +12957,12 @@
                 fillItems('erc')
             }
             document.getElementById('statusEditForm').className = 'status-msg'
+            editAttInit('editFormAttachments', memo)
             document.getElementById('view-edit-form-memo').style.display = 'flex'
         }
 
         function closeEditFormModal() {
+            editAttReset()
             document.getElementById('view-edit-form-memo').style.display = 'none'
             editingFormMemo = null
         }
@@ -12277,6 +12973,8 @@
             const pfx = editing.formType === 'petty_cash' ? 'epc' : 'erc'
             const built = buildFormPayloadFor(editing.formType, pfx, editing.docNumber)
             if (built.error) { showStatus('statusEditForm', 'error', built.error); return }
+            if (editAtt.busy) { showStatus('statusEditForm', 'error', 'กำลังอัปโหลดไฟล์ รอให้เสร็จก่อนบันทึก'); return }
+            const attPatch = editAttPatch()
             showStatus('statusEditForm', 'loading', 'Saving changes...')
             try {
                 const res = await fetch(`/memo/${editing.memoId}`, {
@@ -12284,7 +12982,7 @@
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
                     body: JSON.stringify({
                         docNumber: editing.docNumber, title: built.title, type: built.type,
-                        content: built.content, formData: built.formData
+                        content: built.content, formData: built.formData, ...attPatch
                     })
                 })
                 const data = await res.json().catch(() => ({}))
@@ -12293,7 +12991,7 @@
                     return
                 }
                 // Keep the in-memory lists in sync, then re-render them
-                const patch = (m) => { if (m && m.memoId === editing.memoId) { m.title = built.title; m.type = built.type; m.content = built.content; m.formData = built.formData } }
+                const patch = (m) => { if (m && m.memoId === editing.memoId) { m.title = built.title; m.type = built.type; m.content = built.content; m.formData = built.formData; applyAttachmentPatch(m, attPatch) } }
                 try { (cachedSentMemos || []).forEach(patch); renderSentMemos(cachedSentMemos) } catch (e) {}
                 try { (cachedReceivedMemos || []).forEach(patch); renderReceivedMemos(cachedReceivedMemos) } catch (e) {}
                 try { (cachedPendingApprovals || []).forEach(patch); renderPendingApprovals(cachedPendingApprovals) } catch (e) {}
@@ -12305,6 +13003,7 @@
                 // Refresh the memo detail if it's open
                 if (currentMemoDetail && currentMemoDetail.memoId === editing.memoId) {
                     currentMemoDetail = { ...currentMemoDetail, title: built.title, type: built.type, content: built.content, formData: built.formData }
+                    applyAttachmentPatch(currentMemoDetail, attPatch)
                     try { openMemoDetail(currentMemoDetail) } catch (e) {}
                 }
                 setTimeout(closeEditFormModal, 800)
@@ -14658,7 +15357,7 @@
                     </td>
                     <td data-label="Title">
                         <div style="font-weight:500;">${titleDisplay}</div>
-                        ${acknowledgedInfo}
+                        <div>${acknowledgedInfo}${memoAttachIcons(memo)}</div>
                     </td>
                     <td data-label="Sender" class="td-sender-col" style="font-size:12px;color:var(--ink-muted);display:none;">
                         ${escHtml(memo.senderName || currentUser?.name || 'Unknown')}
@@ -15008,7 +15707,7 @@
                 rows += `<tr style="cursor: pointer;" onclick="openMemoDetail(${memoJson})">
           <td data-label="Date" style="font-size:12px;"><span style="color:var(--ink-muted);">${dateStr}<br><span style="font-size:11px;">${timeStr}</span></span></td>
           <td data-label="Doc Number" style="font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap;">${memo.documentNo || memo.docNumber || '—'}</td>
-          <td data-label="Title"><div style="font-weight:500;">${titleDisplay}</div>${acknowledgedInfo}</td>
+          <td data-label="Title"><div style="font-weight:500;">${titleDisplay}</div><div>${acknowledgedInfo}${memoAttachIcons(memo)}</div></td>
           <td data-label="Sender" style="font-size:12px;color:var(--ink-muted);">${escHtml(senderName)}</td>
           <td data-label="Recipients" class="td-recipient-col" style="font-size:12px;color:var(--ink-muted);display:none;">
             ${escHtml(recipientName)}
@@ -15093,7 +15792,7 @@
                     </td>
                     <td data-label="Title" style="padding: 12px;">
                         <div style="font-weight: 600; color: var(--ink);">
-                            ${escHtml(memo.title)}
+                            ${escHtml(memo.title)}${memoAttachIcons(memo)}
                         </div>
                     </td>
                     <td data-label="Sender" style="padding: 12px; font-size: 12px;">
@@ -15134,17 +15833,19 @@
         }
 
         // ── Load Sent Memos ─────────────────────────
-        async function loadSentMemos(statusFilter = null) {
+        async function loadSentMemos(statusFilter = null, silent = false) {
             const tbody = document.getElementById('sentMemosTbody')
             const statusEl = document.getElementById('sentMemosStatus')
             const searchInput = document.getElementById('topbarSearchInput')
 
+            if (!silent) {
             tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state"><span class="material-symbols-outlined" style="animation:spin 1s linear infinite;display:inline-block;">refresh</span><p data-translate="loadingSentMemos">Loading sent memos...</p></div></td></tr>`
             applyTranslations()
             statusEl.className = 'status-msg loading show'
             statusEl.querySelector('.material-symbols-outlined').textContent = 'hourglass_empty'
             statusEl.querySelector('.msg-text').textContent = 'Fetching sent memorandums...'
             if (searchInput) searchInput.disabled = true
+            }
 
             try {
                 
@@ -15155,6 +15856,7 @@
                 
 
                 if (!res.ok) {
+                    if (silent) return
                     statusEl.className = 'status-msg error show'
                     statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                     statusEl.querySelector('.msg-text').textContent = data.error || 'Failed to load sent memos.'
@@ -15169,9 +15871,10 @@
                 currentViewType = 'sent'
                 currentSentStatusFilter = statusFilter
                 updateSearchPlaceholder()
+                const keepSearch = silent && searchInput ? searchInput.value : ''
                 if (searchInput) {
                     searchInput.disabled = false
-                    searchInput.value = ''
+                    searchInput.value = keepSearch
                 }
 
                 const memosToRender = statusFilter === 'pending'
@@ -15181,7 +15884,9 @@
                         : cachedSentMemos
                 // Render memos according to optional status filter
                 renderSentMemos(memosToRender)
+                if (keepSearch && searchInput) searchInput.dispatchEvent(new Event('input'))
             } catch (e) {
+                if (silent) { console.warn('silent refresh (sent) failed:', e.message); return }
                 statusEl.className = 'status-msg error show'
                 statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                 statusEl.querySelector('.msg-text').textContent = e.message
@@ -15189,16 +15894,18 @@
         }
 
         // ── Load Received Memos ────────────────────────
-        async function loadReceivedMemos(statusFilter = null) {
+        async function loadReceivedMemos(statusFilter = null, silent = false) {
             const statusEl = document.getElementById('receivedMemosStatus')
             const searchInput = document.getElementById('topbarSearchInput')
 
+            if (!silent) {
             document.getElementById('receivedMemosTbody').innerHTML = `<tr><td colspan="7"><div class="empty-state"><span class="material-symbols-outlined" style="animation:spin 1s linear infinite;display:inline-block;">refresh</span><p data-translate="loadingReceivedMemos">Loading received memos...</p></div></td></tr>`
             applyTranslations()
             statusEl.className = 'status-msg loading show'
             statusEl.querySelector('.material-symbols-outlined').textContent = 'hourglass_empty'
             statusEl.querySelector('.msg-text').textContent = 'Fetching received memorandums...'
             if (searchInput) searchInput.disabled = true
+            }
 
             try {
                 
@@ -15209,6 +15916,7 @@
                 
 
                 if (!res.ok) {
+                    if (silent) return
                     statusEl.className = 'status-msg error show'
                     statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                     statusEl.querySelector('.msg-text').textContent = data.error || 'Failed to load received memos.'
@@ -15223,16 +15931,19 @@
                 currentViewType = 'received'
                 currentReceivedStatusFilter = statusFilter
                 updateSearchPlaceholder()
+                const keepSearch = silent && searchInput ? searchInput.value : ''
                 if (searchInput) {
                     searchInput.disabled = false
-                    searchInput.value = ''
+                    searchInput.value = keepSearch
                 }
 
                 const memosToRender = statusFilter === 'approved'
                     ? cachedReceivedMemos.filter(memo => ['approved', 'acknowledged', 'completed'].includes(memo.status))
                     : cachedReceivedMemos
                 renderReceivedMemos(memosToRender)
+                if (keepSearch && searchInput) searchInput.dispatchEvent(new Event('input'))
             } catch (e) {
+                if (silent) { console.warn('silent refresh (received) failed:', e.message); return }
                 statusEl.className = 'status-msg error show'
                 statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                 statusEl.querySelector('.msg-text').textContent = e.message
@@ -20425,17 +21136,19 @@ document.addEventListener('click', function (e) {
         // Cache for pending memos to avoid refetching on View button click
         window.cachedPendingMemos = []
 
-        async function loadPendingApprovals() {
+        async function loadPendingApprovals(silent = false) {
             const tbody = document.getElementById('pendingApprovalsTbody')
             const statusEl = document.getElementById('pendingApprovalsStatus')
             const searchInput = document.getElementById('topbarSearchInput')
 
+            if (!silent) {
             tbody.innerHTML = `<tr><td colspan="7"><div class="empty-state"><span class="material-symbols-outlined" style="animation:spin 1s linear infinite;display:inline-block;">refresh</span><p data-translate="loadingPendingApprovals">Loading pending approvals...</p></div></td></tr>`
             applyTranslations()
             statusEl.className = 'status-msg loading show'
             statusEl.querySelector('.material-symbols-outlined').textContent = 'hourglass_empty'
             statusEl.querySelector('.msg-text').textContent = 'Fetching memos awaiting your approval...'
             if (searchInput) searchInput.disabled = true
+            }
 
             try {
 
@@ -20445,6 +21158,7 @@ document.addEventListener('click', function (e) {
                 const data = await res.json()
 
                 if (!res.ok) {
+                    if (silent) return
                     statusEl.className = 'status-msg error show'
                     statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                     statusEl.querySelector('.msg-text').textContent = data.error || 'Failed to load pending approvals.'
@@ -20459,16 +21173,19 @@ document.addEventListener('click', function (e) {
                 cachedPendingApprovals = pendingMemos
                 currentViewType = 'pending'
                 updateSearchPlaceholder()
+                const keepSearch = silent && searchInput ? searchInput.value : ''
                 if (searchInput) {
                     searchInput.disabled = false
-                    searchInput.value = ''
+                    searchInput.value = keepSearch
                 }
 
                 statusEl.className = 'status-msg'
 
                 // Render all memos
                 renderPendingApprovals(cachedPendingApprovals)
+                if (keepSearch && searchInput) searchInput.dispatchEvent(new Event('input'))
             } catch (err) {
+                if (silent) { console.warn('silent refresh (pending) failed:', err.message); return }
                 statusEl.className = 'status-msg error show'
                 statusEl.querySelector('.material-symbols-outlined').textContent = 'error'
                 statusEl.querySelector('.msg-text').textContent = err.message || 'Error loading approvals'
@@ -21316,12 +22033,196 @@ document.addEventListener('click', function (e) {
             // Clear status
             document.getElementById('statusEditMemo').className = 'status-msg'
 
+            editAttInit('editMemoAttachments', memoData)
+
             // Show edit modal
             document.getElementById('view-edit-memo').style.display = 'flex'
         }
 
+        // ═════════════════════════════════════════════════════
+        // Attachments in edit mode (all memo types): keep / remove existing images & files, add new ones
+        // Nothing is sent to the server unless the user changed the attachments (editAtt.dirty).
+        // ═════════════════════════════════════════════════════
+        const editAtt = { containerId: null, images: [], files: [], dirty: false, busy: 0, msg: '' }
+
+        function editAttInit(containerId, memo) {
+            editAtt.containerId = containerId
+            editAtt.images = (memo && Array.isArray(memo.imageUrls) && memo.imageUrls.length)
+                ? memo.imageUrls.slice() : (memo && memo.imageUrl ? [memo.imageUrl] : [])
+            editAtt.files = (memo && Array.isArray(memo.fileUrls)) ? memo.fileUrls.slice() : []
+            editAtt.dirty = false
+            editAtt.busy = 0
+            editAtt.msg = ''
+            editAttRender()
+        }
+
+        function editAttReset() {
+            const box = editAtt.containerId && document.getElementById(editAtt.containerId)
+            if (box) box.innerHTML = ''
+            editAtt.containerId = null; editAtt.images = []; editAtt.files = []; editAtt.dirty = false; editAtt.busy = 0
+        }
+
+        function editAttPatch() {
+            if (!editAtt.dirty) return {}
+            return { imageUrls: editAtt.images.slice(), fileUrls: editAtt.files.slice() }
+        }
+
+        // Small icons shown in the memo tables when a memo has images / attached files (like the comment icon)
+        function memoAttachIcons(memo) {
+            if (!memo) return ''
+            const imgs = Array.isArray(memo.imageUrls) && memo.imageUrls.length ? memo.imageUrls.length : (memo.imageUrl ? 1 : 0)
+            const files = Array.isArray(memo.fileUrls) ? memo.fileUrls.length : 0
+            const icon = (name, n, label) => `<span class="material-symbols-outlined" title="${label} ${n}" style="font-size: 18px; vertical-align: middle; margin-left: 10px; color: var(--ink-muted);">${name}</span>`
+            return (imgs ? icon('image', imgs, 'รูปภาพ') : '') + (files ? icon('attach_file', files, 'ไฟล์แนบ') : '')
+        }
+
+        function applyAttachmentPatch(m, patch) {
+            if (!m || !patch || !('imageUrls' in patch)) return
+            m.imageUrls = patch.imageUrls.length ? patch.imageUrls.slice() : null
+            m.imageUrl = patch.imageUrls.length ? patch.imageUrls[0] : ''
+            m.fileUrls = patch.fileUrls.length ? patch.fileUrls.slice() : null
+        }
+
+        function editAttUploadOne(file, folder, onProgress) {
+            return new Promise((resolve, reject) => {
+                const fd = new FormData()
+                fd.append('file', file)
+                fd.append('upload_preset', CLOUDINARY_CONFIG.uploadPreset)
+                fd.append('folder', folder)
+                fd.append('resource_type', 'auto')
+                const xhr = new XMLHttpRequest()
+                xhr.upload.addEventListener('progress', e => { if (e.lengthComputable) onProgress(e.loaded / e.total) })
+                xhr.addEventListener('load', () => {
+                    if (xhr.status === 200) { try { resolve(JSON.parse(xhr.responseText).secure_url) } catch (e) { reject(e) } }
+                    else reject(new Error(`Upload failed for ${file.name}`))
+                })
+                xhr.addEventListener('error', () => reject(new Error(`Upload error for ${file.name}`)))
+                xhr.open('POST', CLOUDINARY_CONFIG.uploadUrl)
+                xhr.send(fd)
+            })
+        }
+
+        async function editAttAdd(kind, fileList) {
+            const files = Array.from(fileList || [])
+            if (!files.length) return
+            const todo = []
+            for (const f of files) {
+                if (kind === 'image') {
+                    if (!f.type.startsWith('image/')) { editAtt.msg = `"${f.name}" ไม่ใช่ไฟล์รูปภาพ`; continue }
+                } else {
+                    if (!ALLOWED_FILE_TYPES[f.type]) { editAtt.msg = `"${f.name}" ประเภทไฟล์ไม่รองรับ`; continue }
+                    if (f.size > 10 * 1024 * 1024) { editAtt.msg = `"${f.name}" ใหญ่เกิน 10MB`; continue }
+                }
+                todo.push(f)
+            }
+            if (!todo.length) { editAttRender(); return }
+            editAtt.busy++
+            editAtt.msg = ''
+            editAttRender()
+            try {
+                let done = 0
+                for (const f of todo) {
+                    const upload = kind === 'image' ? await compressImageFile(f) : f
+                    const url = await editAttUploadOne(upload, CLOUDINARY_CONFIG.folder + (kind === 'image' ? '' : '/files'), p => {
+                        const bar = document.getElementById('editAttProgress')
+                        if (bar) bar.style.width = (((done + p) / todo.length) * 100) + '%'
+                    })
+                    done++
+                    if (kind === 'image') editAtt.images.push(url)
+                    else editAtt.files.push({ url, name: f.name, size: f.size })
+                    editAtt.dirty = true
+                    editAttRender()
+                }
+            } catch (e) {
+                console.error('Edit upload error:', e)
+                editAtt.msg = 'อัปโหลดไม่สำเร็จ: ' + e.message
+            } finally {
+                editAtt.busy = Math.max(0, editAtt.busy - 1)
+                editAttRender()
+            }
+        }
+
+        function editAttRemove(kind, index) {
+            if (kind === 'image') editAtt.images.splice(index, 1); else editAtt.files.splice(index, 1)
+            editAtt.dirty = true
+            editAttRender()
+        }
+
+        function editAttRender() {
+            const box = editAtt.containerId && document.getElementById(editAtt.containerId)
+            if (!box) return
+            const mk = (tag, css, text) => { const el = document.createElement(tag); if (css) el.style.cssText = css; if (text != null) el.textContent = text; return el }
+            const btnCss = 'width: 100%; box-sizing: border-box; padding: 12px 14px; background: var(--surface); border: 2px dashed var(--border); border-radius: var(--radius); font-family: inherit; font-size: 13px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--ink);'
+            const xCss = 'width: 24px; height: 24px; border-radius: 50%; background: var(--red); color: white; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; flex-shrink: 0;'
+            const icon = (name, size) => { const i = mk('span', `font-size: ${size || 18}px;`, name); i.className = 'material-symbols-outlined'; return i }
+
+            box.innerHTML = ''
+            const wrap = mk('div', 'border-top: 1px solid var(--border); padding-top: 14px; min-width: 0; max-width: 100%;')
+            wrap.appendChild(mk('div', 'font-weight: 600; font-size: 13px; margin-bottom: 10px; color: var(--ink);', 'ไฟล์แนบ / รูปภาพ (แก้ไขได้ ลบรูปเดิมหรือเพิ่มใหม่)'))
+
+            const cols = mk('div', 'display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px;')
+            // Images
+            const imgCol = mk('div', 'min-width: 0;')
+            imgCol.appendChild(mk('div', 'font-size: 12px; color: var(--ink-muted); margin-bottom: 6px;', `รูปภาพ (${editAtt.images.length})`))
+            const gallery = mk('div', 'display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 8px; margin-bottom: 8px;')
+            editAtt.images.forEach((url, i) => {
+                const cell = mk('div', 'position: relative; width: 100%; aspect-ratio: 1;')
+                const img = mk('img', 'width: 100%; height: 100%; object-fit: cover; border-radius: var(--radius); border: 1px solid var(--border); cursor: pointer;')
+                img.src = url
+                img.onclick = () => openImageModal(url)
+                const x = mk('button', xCss + ' position: absolute; top: -8px; right: -8px;')
+                x.type = 'button'; x.title = 'ลบรูปนี้'; x.appendChild(icon('close', 14))
+                x.onclick = e => { e.stopPropagation(); editAttRemove('image', i) }
+                cell.appendChild(img); cell.appendChild(x); gallery.appendChild(cell)
+            })
+            imgCol.appendChild(gallery)
+            const imgBtn = mk('button', btnCss); imgBtn.type = 'button'
+            imgBtn.appendChild(icon('upload_file')); imgBtn.appendChild(mk('span', '', 'เพิ่มรูปภาพ'))
+            const imgInput = mk('input'); imgInput.type = 'file'; imgInput.accept = 'image/*'; imgInput.multiple = true; imgInput.style.display = 'none'
+            imgInput.onchange = () => { editAttAdd('image', imgInput.files); imgInput.value = '' }
+            imgBtn.onclick = () => imgInput.click()
+            imgCol.appendChild(imgBtn); imgCol.appendChild(imgInput)
+            // Files
+            const fileCol = mk('div', 'min-width: 0;')
+            fileCol.appendChild(mk('div', 'font-size: 12px; color: var(--ink-muted); margin-bottom: 6px;', `ไฟล์เอกสาร (${editAtt.files.length})`))
+            const list = mk('div', 'display: grid; gap: 6px; margin-bottom: 8px;')
+            editAtt.files.forEach((f, i) => {
+                const url = typeof f === 'string' ? f : f.url
+                const name = typeof f === 'string' ? `File ${i + 1}` : (f.name || `File ${i + 1}`)
+                const row = mk('div', 'display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);')
+                const left = mk('a', 'display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; text-decoration: none; color: var(--ink); font-size: 13px;')
+                left.href = url; left.target = '_blank'; left.rel = 'noopener noreferrer'
+                left.appendChild(icon('description', 18))
+                left.appendChild(mk('span', 'white-space: nowrap; overflow: hidden; text-overflow: ellipsis;', name))
+                const x = mk('button', xCss); x.type = 'button'; x.title = 'ลบไฟล์นี้'; x.appendChild(icon('close', 14))
+                x.onclick = () => editAttRemove('file', i)
+                row.appendChild(left); row.appendChild(x); list.appendChild(row)
+            })
+            fileCol.appendChild(list)
+            const fileBtn = mk('button', btnCss); fileBtn.type = 'button'
+            fileBtn.appendChild(icon('attach_file')); fileBtn.appendChild(mk('span', '', 'เพิ่มไฟล์'))
+            const fileInput = mk('input'); fileInput.type = 'file'; fileInput.accept = '.pdf,.doc,.docx,.xls,.xlsx,.txt,.ppt,.pptx'; fileInput.multiple = true; fileInput.style.display = 'none'
+            fileInput.onchange = () => { editAttAdd('file', fileInput.files); fileInput.value = '' }
+            fileBtn.onclick = () => fileInput.click()
+            fileCol.appendChild(fileBtn); fileCol.appendChild(fileInput)
+
+            cols.appendChild(imgCol); cols.appendChild(fileCol)
+            wrap.appendChild(cols)
+            if (editAtt.busy) {
+                const pw = mk('div', 'margin-top: 10px;')
+                pw.appendChild(mk('div', 'font-size: 12px; color: var(--ink-muted); margin-bottom: 4px;', 'กำลังอัปโหลด...'))
+                const barWrap = mk('div'); barWrap.className = 'progress-bar-wrap show'
+                const bar = mk('div'); bar.className = 'progress-bar'; bar.id = 'editAttProgress'; bar.style.width = '0%'
+                barWrap.appendChild(bar); pw.appendChild(barWrap); wrap.appendChild(pw)
+            }
+            if (editAtt.msg) wrap.appendChild(mk('div', 'margin-top: 8px; font-size: 12px; color: var(--red);', editAtt.msg))
+            if (editAtt.dirty) wrap.appendChild(mk('div', 'margin-top: 8px; font-size: 12px; color: var(--ink-muted);', 'มีการเปลี่ยนแปลงไฟล์แนบ — กด Save Changes เพื่อบันทึก'))
+            box.appendChild(wrap)
+        }
+
         // ── Close Edit Memo Modal ────────────────────────────
         function closeEditMemoModal() {
+            editAttReset()
             document.getElementById('view-edit-memo').style.display = 'none'
             currentEditingMemoId = null
             currentEditingMemoSource = null
@@ -21353,6 +22254,10 @@ document.addEventListener('click', function (e) {
 
             if (!docNumber || !title || !content) {
                 showStatus('statusEditMemo', 'error', 'Document number, title and content are required')
+                return
+            }
+            if (editAtt.busy) {
+                showStatus('statusEditMemo', 'error', 'กำลังอัปโหลดไฟล์ รอให้เสร็จก่อนบันทึก')
                 return
             }
 
@@ -21481,6 +22386,9 @@ document.addEventListener('click', function (e) {
                     bodyObj.items = itemsToSave.length > 0 ? itemsToSave : (Array.isArray(currentEditingMemoData.items) ? currentEditingMemoData.items : [])
                 }
 
+                const attPatch = editAttPatch()
+                Object.assign(bodyObj, attPatch)
+
                 const res = await fetch(`/memo/${currentEditingMemoId}`, {
                     method: 'PUT',
                     headers: {
@@ -21511,6 +22419,7 @@ document.addEventListener('click', function (e) {
                             cachedSentMemos[i].title = finalTitle
                             cachedSentMemos[i].type = memoType
                             cachedSentMemos[i].content = contentToSave  // Use contentToSave (object if R&D Project, Raw Material, or Sample Product)
+                            applyAttachmentPatch(cachedSentMemos[i], attPatch)
                             // Preserve items for Sample Product memos
                             if (isSampleProdEditing) {
                                 cachedSentMemos[i].items = itemsToSave.length > 0 ? itemsToSave : (Array.isArray(currentEditingMemoData.items) ? currentEditingMemoData.items : [])
@@ -21531,6 +22440,7 @@ document.addEventListener('click', function (e) {
                             cachedReceivedMemos[i].title = finalTitle
                             cachedReceivedMemos[i].type = memoType
                             cachedReceivedMemos[i].content = contentToSave  // Use contentToSave (object if R&D Project, Raw Material, or Sample Product)
+                            applyAttachmentPatch(cachedReceivedMemos[i], attPatch)
                             if (isSampleProdEditing) {
                                 cachedReceivedMemos[i].items = itemsToSave.length > 0 ? itemsToSave : (Array.isArray(currentEditingMemoData.items) ? currentEditingMemoData.items : [])
                             }
@@ -21550,6 +22460,7 @@ document.addEventListener('click', function (e) {
                             cachedPendingApprovals[i].title = finalTitle
                             cachedPendingApprovals[i].type = memoType
                             cachedPendingApprovals[i].content = contentToSave  // Use contentToSave (object if R&D Project, Raw Material, or Sample Product)
+                            applyAttachmentPatch(cachedPendingApprovals[i], attPatch)
                             if (isSampleProdEditing) {
                                 cachedPendingApprovals[i].items = itemsToSave.length > 0 ? itemsToSave : (Array.isArray(currentEditingMemoData.items) ? currentEditingMemoData.items : [])
                             }
